@@ -17,6 +17,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * Phone-side Bluetooth Classic (RFCOMM / SPP) relay for MLRC ACCS.
@@ -41,7 +42,7 @@ class BluetoothRelay(private val context: Context) {
     private var acceptThread: Thread? = null
     private var rfcommSocket: BluetoothSocket? = null
     private var relaySocket: LocalSocket? = null
-    private val pumpThreads = mutableListOf<Thread>()
+    private val pumpThreads = CopyOnWriteArrayList<Thread>()
 
     @Volatile
     private var running = false
@@ -122,11 +123,19 @@ class BluetoothRelay(private val context: Context) {
         rfcommSocket = null
         closeQuietly(relaySocket)
         relaySocket = null
-        for (thread in pumpThreads) {
+        val pumps = pumpThreads.toList()
+        for (thread in pumps) {
             thread.interrupt()
         }
+        for (thread in pumps) {
+            joinQuietly(thread, 1_000)
+        }
         pumpThreads.clear()
-        acceptThread?.interrupt()
+        val accept = acceptThread
+        accept?.interrupt()
+        if (accept != null && accept != Thread.currentThread()) {
+            joinQuietly(accept, 1_000)
+        }
         acceptThread = null
     }
 

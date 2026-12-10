@@ -78,11 +78,19 @@ Both apps must be discoverable and connected to the same LAN; allow the app thro
 
 Connect an Android phone to the desktop over USB, enable ADB debugging, and run peer discovery on the desktop. The desktop applies `adb forward` and `adb reverse` rules for the attached phone; on Android, select **USB Host (ADB tunnel)** and start transmit or receive. The two directions use distinct ADB client ports so their local listeners do not conflict. This is an ADB-backed TCP tunnel, not the standalone libusb bulk transport.
 
+### Device identity and transport clustering
+
+Each MLRC installation creates a persistent random `node_id`. Wi-Fi mDNS and the ADB/USB presence endpoint advertise this ID, and Bluetooth exchanges it through the first RFCOMM identity frame. Verified endpoint-to-node bindings are persisted, so transport entries cluster immediately on later discovery. Transiently lost mDNS entries remain in the same device group as unavailable, but are excluded from automatic handover candidates. Pairing MAC addresses, IP addresses, and ADB serials remain transport endpoints; they are never treated as device identity.
+
+Automatic fallback policy candidates are restricted to currently available channels with the same verified `node_id`. Either endpoint can initiate recovery: the transmitter reacts to worker failure or policy degradation, while the receiver reacts to sustained silence and asks the transmitter to coordinate a cutover. During migration, the sender switches the receiver through its identity-verified presence endpoint, waits for readiness, and only then moves the transmitter. If transmitter startup fails, the sender requests receiver rollback to the previous transport.
+
 ### Current Bluetooth workflow
 
 Pair the phone and desktop once in the operating-system Bluetooth settings. Peer discovery lists paired devices through Windows Plug and Play and Android `BluetoothAdapter.getBondedDevices`; an active RFCOMM/profile connection is not required for discovery. On Android, allow the `BLUETOOTH_CONNECT` prompt the first time discovery runs. Select the phone in the desktop app or the desktop in the Android app, start the receiver on one side, and then start the transmitter on the other.
 
 The phone hosts the MLRC SPP RFCOMM server and the desktop connects as the client. The paired devices must still be powered on and within range; pairing is required, but an active Bluetooth connection before starting MLRC is not.
+
+The Bluetooth bridge exchanges periodic peer-identity heartbeats. A stale RFCOMM/local-relay socket is invalidated and reconnected without ending the session; Android teardown waits for relay and pump threads to release their sockets before another Bluetooth session can start. Coordinated USB-to-Bluetooth migration pre-arms Android's SPP server before the Windows receiver connects.
 
 The stream uses H.264 when OpenH264 is available and otherwise falls back to independent JPEG frames. H.265, audio, encryption, and peer authentication are not implemented. Wi-Fi UDP frame packets are acknowledged and retried; the ADB and Bluetooth paths use ordered reliable streams. All paths remain unencrypted and should only be used on trusted links.
 

@@ -1,0 +1,44 @@
+{
+  "generatedAt": "2026-12-10T12:57:14.504257Z",
+  "identityClustering": {
+    "wifiUsb": false,
+    "bluetoothJoinedKnownPeer": true
+  },
+  "migration": {
+    "wifiToUsb": false,
+    "usbToBluetooth": true
+  },
+  "failureRecovery": {
+    "wifiOffToUsb": false
+  },
+  "results": [
+    {
+      "transport": "usb",
+      "direction": "windows->android",
+      "result": "PASS",
+      "durationSeconds": 30,
+      "receivedFrames": 115
+    },
+    {
+      "transport": "usb",
+      "direction": "android->windows",
+      "result": "PASS",
+      "durationSeconds": 30,
+      "receivedFrames": 110
+    },
+    {
+      "transport": "bluetooth",
+      "direction": "windows->android",
+      "result": "PASS",
+      "durationSeconds": 30,
+      "receivedFrames": 114
+    },
+    {
+      "transport": "bluetooth",
+      "direction": "android->windows",
+      "result": "PASS",
+      "durationSeconds": 30,
+      "receivedFrames": 109
+    }
+  ]
+}

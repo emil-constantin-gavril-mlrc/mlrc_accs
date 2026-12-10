@@ -21,6 +21,7 @@
 //! framing applies and no ACK layer is needed.
 
 use std::io::{self, Read, Write};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use crate::{BackendError, CommType, LinkMetrics};
@@ -33,9 +34,7 @@ const SOCK_STREAM: i32 = 1;
 const BTHPROTO_RFCOMM: i32 = 3;
 const SOL_SOCKET: i32 = 0xFFFF;
 const SO_RCVTIMEO: i32 = 0x1006;
-const SO_SNDTIMEO: i32 = 0x1007;
-const WSAECONNREFUSED: i32 = 10061;
-const WSAEHOSTUNREACH: i32 = 10065;
+const SO_SNDTIMEO: i32 = 0x1005;
 const WSAETIMEDOUT: i32 = 10060;
 const INVALID_SOCKET: usize = usize::MAX;
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
@@ -230,9 +229,10 @@ fn parse_mac(text: &str) -> Result<MacAddr, BackendError> {
 
 pub struct BtRfcommTransport {
     address: SockAddrBth,
-    description: String,
     stream: Option<RfcommSocket>,
+    pending_connect: Option<Receiver<Result<RfcommSocket, String>>>,
     framer: StreamFramer,
+    last_receive_at: Option<Instant>,
     last_connect_attempt: Option<Instant>,
     connect_retry_delay: Duration,
     window_started: Instant,
@@ -247,9 +247,10 @@ impl BtRfcommTransport {
         let mac = parse_mac(address)?;
         Ok(Self {
             address: SockAddrBth::rfcomm_spp(&mac),
-            description: format!("rfcomm://{mac}"),
             stream: None,
+            pending_connect: None,
             framer: StreamFramer::new(),
+            last_receive_at: None,
             last_connect_attempt: None,
             connect_retry_delay: Duration::from_millis(700),
             window_started: Instant::now(),
@@ -258,13 +259,13 @@ impl BtRfcommTransport {
         })
     }
 
-    fn connect_now(&mut self) -> Result<Option<RfcommSocket>, BackendError> {
+    fn connect_socket(address: SockAddrBth) -> Result<RfcommSocket, String> {
         let handle = unsafe { socket(AF_BTH, SOCK_STREAM, BTHPROTO_RFCOMM) };
         if handle == INVALID_SOCKET {
             let code = unsafe { WSAGetLastError() };
-            return Err(BackendError::Transport(format!(
+            return Err(format!(
                 "cannot create an RFCOMM socket (winsock code {code}); is a Bluetooth adapter available?"
-            )));
+            ));
         }
         let receive_timeout = READ_TIMEOUT.as_millis().min(i32::MAX as u128) as i32;
         let send_timeout = SEND_TIMEOUT.as_millis().min(i32::MAX as u128) as i32;
@@ -284,11 +285,10 @@ impl BtRfcommTransport {
                 std::mem::size_of::<i32>() as i32,
             );
         }
-        let sockaddr = self.address;
         let result = unsafe {
             connect(
                 handle,
-                std::ptr::addr_of!(sockaddr).cast::<SockAddr>(),
+                std::ptr::addr_of!(address).cast::<SockAddr>(),
                 std::mem::size_of::<SockAddrBth>() as i32,
             )
         };
@@ -297,29 +297,41 @@ impl BtRfcommTransport {
             unsafe {
                 let _ = closesocket(handle);
             }
-            return match code {
-                // The peer's SPP server is not listening yet (e.g. the phone
-                // app has not started its Bluetooth server): not fatal, the
-                // next poll retries after the delay.
-                WSAECONNREFUSED => Ok(None),
-                // Not paired / out of range / radio off: fatal at session
-                // start so the UI can surface a clear reason.
-                WSAEHOSTUNREACH => Err(BackendError::Transport(format!(
-                    "no route to the Bluetooth peer {}; is the device paired and powered on?",
-                    self.description
-                ))),
-                other => Err(BackendError::Transport(format!(
-                    "connect to {} (service class SPP) failed with winsock code {other}",
-                    self.description
-                ))),
-            };
+            return Err(format!("RFCOMM connect failed with winsock code {code}"));
         }
-        Ok(Some(RfcommSocket(handle)))
+        Ok(RfcommSocket(handle))
+    }
+
+    fn start_connect(&mut self) {
+        let address = self.address;
+        let (sender, receiver) = mpsc::channel();
+        self.pending_connect = Some(receiver);
+        std::thread::spawn(move || {
+            let _ = sender.send(Self::connect_socket(address));
+        });
     }
 
     fn ensure_stream(&mut self) -> Result<bool, BackendError> {
         if self.stream.is_some() {
             return Ok(true);
+        }
+        if let Some(pending) = self.pending_connect.take() {
+            match pending.try_recv() {
+                Ok(Ok(socket)) => {
+                    self.framer.reset();
+                    self.last_receive_at = None;
+                    self.stream = Some(socket);
+                    return Ok(true);
+                }
+                Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
+                    self.last_connect_attempt = Some(Instant::now());
+                    return Ok(false);
+                }
+                Err(TryRecvError::Empty) => {
+                    self.pending_connect = Some(pending);
+                    return Ok(false);
+                }
+            }
         }
         if self
             .last_connect_attempt
@@ -328,19 +340,15 @@ impl BtRfcommTransport {
             return Ok(false);
         }
         self.last_connect_attempt = Some(Instant::now());
-        match self.connect_now()? {
-            Some(socket) => {
-                self.framer.reset();
-                self.stream = Some(socket);
-                Ok(true)
-            }
-            None => Ok(false),
-        }
+        self.start_connect();
+        Ok(false)
     }
 
     fn invalidate_stream(&mut self) {
         self.stream = None;
+        self.pending_connect = None;
         self.framer.reset();
+        self.last_receive_at = None;
         self.last_connect_attempt = None;
     }
 
@@ -370,12 +378,22 @@ impl Transport for BtRfcommTransport {
         if !self.ensure_stream()? {
             return Err(BackendError::Io(io::Error::from(io::ErrorKind::WouldBlock)));
         }
+        if self
+            .last_receive_at
+            .is_some_and(|received| received.elapsed() > Duration::from_secs(6))
+        {
+            self.invalidate_stream();
+            return Err(BackendError::Io(io::Error::from(io::ErrorKind::WouldBlock)));
+        }
         let Some(stream) = self.stream.as_mut() else {
             return Err(BackendError::Io(io::Error::from(io::ErrorKind::WouldBlock)));
         };
         if let Err(error) = framing::write_frame(stream, frame) {
             self.invalidate_stream();
-            return Err(BackendError::Io(error));
+            return Err(BackendError::Io(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                error,
+            )));
         }
         self.note_bytes(frame.len() + framing::LENGTH_PREFIX_BYTES);
         Ok(())
@@ -391,13 +409,17 @@ impl Transport for BtRfcommTransport {
             .expect("the stream presence was checked above");
         match framing::read_frame(stream, &mut self.framer, MAX_FRAME_BYTES) {
             Ok(Some(frame)) => {
+                self.last_receive_at = Some(Instant::now());
                 self.note_bytes(frame.len() + framing::LENGTH_PREFIX_BYTES);
                 Ok(frame)
             }
             Ok(None) => Err(BackendError::Io(io::Error::from(io::ErrorKind::WouldBlock))),
             Err(error) => {
                 self.invalidate_stream();
-                Err(error)
+                Err(BackendError::Io(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    error,
+                )))
             }
         }
     }

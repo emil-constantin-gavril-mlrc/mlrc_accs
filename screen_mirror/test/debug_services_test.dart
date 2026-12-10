@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:screen_mirror/debug_services.dart';
+import 'package:screen_mirror/peer_identity.dart';
 
 void main() {
   test('self-discovery rejects addresses owned by the local host', () {
@@ -11,6 +12,72 @@ void main() {
       isLocalPeerAddress('192.168.1.202', {'192.168.1.140', '192.168.1.175'}),
       isFalse,
     );
+  });
+
+  test('transport nodes cluster by persistent peer identity', () {
+    final nodes = [
+      const DiscoveredNode(
+        id: 'wifi',
+        address: '192.168.1.42',
+        transport: 'Wi-Fi (mDNS)',
+        port: 38421,
+        nodeId: 'a3a3a3a3-a3a3-4a3a-8a3a-a3a3a3a3a3a3',
+        displayName: 'Phone',
+      ),
+      const DiscoveredNode(
+        id: 'usb',
+        address: '127.0.0.1',
+        transport: 'USB (ADB tunnel)',
+        port: 38431,
+        nodeId: 'a3a3a3a3-a3a3-4a3a-8a3a-a3a3a3a3a3a3',
+        displayName: 'Phone',
+      ),
+      const DiscoveredNode(
+        id: 'headphones',
+        address: 'AA:BB:CC:DD:EE:FF',
+        transport: 'Bluetooth (RFCOMM)',
+        port: 0,
+      ),
+    ];
+
+    final devices = groupPeerNodes(nodes);
+    expect(devices, hasLength(2));
+    expect(devices.first.displayName, 'Phone');
+    expect(devices.first.channels, hasLength(2));
+    expect(
+      samePeerChannels(nodes, 'a3a3a3a3-a3a3-4a3a-8a3a-a3a3a3a3a3a3'),
+      hasLength(2),
+    );
+  });
+
+  test('identity announcement round-trips as an identity frame', () {
+    const identity = PeerIdentity(
+      nodeId: 'b4b4b4b4-b4b4-4b4b-8b4b-b4b4b4b4b4b4',
+      displayName: 'Desktop',
+    );
+    final announcement = parseIdentityFrame(encodeIdentityFrame(identity));
+    expect(announcement?.nodeId, identity.nodeId);
+    expect(announcement?.displayName, identity.displayName);
+  });
+
+  test('cached endpoint identity resolves a transport on later discovery', () {
+    const node = DiscoveredNode(
+      id: 'BT Phone',
+      address: 'aa:bb:cc:dd:ee:ff',
+      transport: 'Bluetooth (RFCOMM)',
+      port: 0,
+    );
+    const identity = PeerIdentityAnnouncement(
+      nodeId: 'c5c5c5c5-c5c5-4c5c-8c5c-c5c5c5c5c5c',
+      displayName: 'Phone',
+    );
+
+    final resolved = applyPeerIdentityBinding(node, {
+      peerEndpointBindingKey(node): identity,
+    });
+
+    expect(resolved.nodeId, identity.nodeId);
+    expect(groupPeerNodes([resolved]), hasLength(1));
   });
 
   group('parseAdbDevices', () {

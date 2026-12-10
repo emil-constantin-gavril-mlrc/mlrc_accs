@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 
 import 'app_log.dart';
 import 'debug_services.dart';
+import 'peer_identity.dart';
 import 'screen_capture_service.dart';
 import 'rust_transport.dart';
 
@@ -66,6 +67,8 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
   bool _initialized = false;
   final ScreenCaptureService _screenCaptureService = ScreenCaptureService();
   late final LocalPeerDiscovery _peerDiscovery;
+  late final Future<PeerIdentity> _localIdentity;
+  Map<String, PeerIdentityAnnouncement> _peerIdentityBindings = {};
   RustTransport? _rustTransport;
   Timer? _receivePollTimer;
   Timer? _streamTimer;
@@ -89,6 +92,7 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
   int _screencapCount = 0;
   String _lastScreencapTime = 'Never';
   String? _selectedPeerId;
+  int _selectedComm = mlrcCommWifi;
 
   // --- H.264 video + fallback-policy state ---------------------------------
   // Decoded receive-side video frame (RGBA), kept across transport restarts.
@@ -100,7 +104,11 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
   // (same mapping the Rust policy ABI uses).
   int? _sessionComm;
   String? _sessionPeerId;
+  String? _sessionNodeId;
+  DiscoveredNode? _sessionPeer;
+  bool _sessionUsesTestPayload = false;
   Timer? _policyTimer;
+  Timer? _bluetoothHeartbeatTimer;
   bool _policyBusy = false;
   // Per-link metrics survive handovers so candidates reach "measured" status.
   final Map<int, LinkMetricsSnapshot> _linkMetricsByComm = {};
@@ -110,6 +118,7 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
   List<DiscoveredNode> _btNodes = [];
   DateTime _lastFrameLogAt = DateTime.fromMillisecondsSinceEpoch(0);
   bool _videoDecodeErrorLogged = false;
+  bool _recoveringTransport = false;
 
   static const String _btTransportName = 'Bluetooth (RFCOMM)';
 
@@ -132,24 +141,18 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
       if (comm == mlrcCommBluetooth) return 'Bluetooth (RFCOMM)';
       return 'Wi-Fi (Rust UDP)';
     }
-    for (final node in _peerPickerItems()) {
-      if (node.id == _selectedPeerId) {
-        if (node.transport == _usbTransportName) return 'USB (ADB tunnel)';
-        if (node.transport == _btTransportName) return 'Bluetooth (RFCOMM)';
-        return 'Wi-Fi (Rust UDP)';
-      }
+    final selected = _selectedTransportNode();
+    if (selected != null) {
+      if (selected.transport == _usbTransportName) return 'USB (ADB tunnel)';
+      if (selected.transport == _btTransportName) return 'Bluetooth (RFCOMM)';
+      return 'Wi-Fi (Rust UDP)';
     }
     return 'Not selected';
   }
 
   IconData get _commIcon {
     final comm = _sessionComm;
-    final selected = _peerPickerItems().where(
-      (node) => node.id == _selectedPeerId,
-    );
-    final selectedTransport = selected.isEmpty
-        ? null
-        : selected.first.transport;
+    final selectedTransport = _selectedTransportNode()?.transport;
     if (comm == mlrcCommUsb || selectedTransport == _usbTransportName) {
       return Icons.usb;
     }
@@ -163,6 +166,13 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
   void initState() {
     super.initState();
     _activeMode = _envMode;
+    _localIdentity = PeerIdentity.loadOrCreate();
+    unawaited(
+      PeerIdentity.loadEndpointBindings().then((bindings) {
+        if (!mounted) return;
+        setState(() => _peerIdentityBindings = Map.of(bindings));
+      }),
+    );
     _peerDiscovery = LocalPeerDiscovery(
       onNodesChanged: (nodes) {
         if (!mounted) {
@@ -182,9 +192,7 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
           _networkNodes = nodes;
           final selectedStillKnown =
               _selectedPeerId != null &&
-              (nodes.any((node) => node.id == _selectedPeerId) ||
-                  _adbNodes.any((node) => node.id == _selectedPeerId) ||
-                  _btNodes.any((node) => node.id == _selectedPeerId));
+              _peerDevices().any((device) => device.key == _selectedPeerId);
           if (!selectedStillKnown) {
             _selectedPeerId = null;
           }
@@ -193,6 +201,7 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
       onError: (error) {
         if (mounted) _logEvent('[Discovery error] $error');
       },
+      onControlRequest: _handlePeerControlRequest,
     );
     if (_showDebugPanel) {
       developer.registerExtension('ext.mlrc.e2e', (method, parameters) async {
@@ -209,14 +218,20 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
               final mode = parameters['mode'];
               final payload = parameters['payload'];
               final peerAddress = parameters['peerAddress'];
+              final peerPort = int.tryParse(
+                parameters['peerPort']?.toString() ?? '',
+              );
               if (transport == null || mode == null) {
                 throw const FormatException('transport and mode are required');
               }
+
               final items = _peerPickerItems();
               final matches = items.where((node) {
                 if (transport == 'wifi') {
                   return !_nodeMatchesComm(node, mlrcCommUsb) &&
-                      !_nodeMatchesComm(node, mlrcCommBluetooth);
+                      !_nodeMatchesComm(node, mlrcCommBluetooth) &&
+                      (peerAddress == null || node.address == peerAddress) &&
+                      (peerPort == null || node.port == peerPort);
                 }
                 if (transport == 'usb') {
                   return _nodeMatchesComm(node, mlrcCommUsb);
@@ -231,13 +246,18 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
               if (matches.isEmpty &&
                   transport == 'wifi' &&
                   peerAddress != null) {
-                matches.add(_peerDiscovery.addManualNode(peerAddress));
+                matches.add(
+                  _peerDiscovery.addManualNode(peerAddress, port: peerPort),
+                );
               }
               if (matches.isEmpty) {
                 throw StateError('No $transport peer discovered');
               }
               final peer = matches.first;
-              setState(() => _selectedPeerId = peer.id);
+              setState(() {
+                _selectedPeerId = peer.peerKey;
+                _selectedComm = _commForNode(peer);
+              });
               await _startSession(
                 mode,
                 peer,
@@ -258,15 +278,82 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
               return developer.ServiceExtensionResponse.result(
                 jsonEncode({'ok': true}),
               );
+            case 'restart_bluetooth':
+              if (!Platform.isAndroid || _sessionComm != mlrcCommBluetooth) {
+                throw StateError('Active Android Bluetooth session required');
+              }
+              await _bluetoothChannel.invokeMethod<void>('stopBt');
+              await Future<void>.delayed(const Duration(milliseconds: 500));
+              await _bluetoothChannel.invokeMethod<void>('startBtServer');
+              return developer.ServiceExtensionResponse.result(
+                jsonEncode({'ok': true}),
+              );
             case 'inject':
               final transport = _rustTransport;
               final payload = parameters['payload'];
               if (transport == null || !_isStreaming || payload == null) {
                 throw StateError('No active session or payload');
               }
-              transport.sendFrame(Uint8List.fromList(utf8.encode(payload)));
+              final bytes = Uint8List.fromList(utf8.encode(payload));
+              Object? lastError;
+              for (var attempt = 0; attempt < 200; attempt += 1) {
+                try {
+                  transport.sendFrame(bytes);
+                  lastError = null;
+                  break;
+                } catch (error) {
+                  lastError = error;
+                  if (!error.toString().contains('transmit queue is full')) {
+                    rethrow;
+                  }
+                  await Future<void>.delayed(const Duration(milliseconds: 50));
+                }
+              }
+              if (lastError != null) throw lastError;
               return developer.ServiceExtensionResponse.result(
                 jsonEncode({'ok': true}),
+              );
+            case 'migrate':
+              final targetComm = int.tryParse(
+                parameters['target_comm']?.toString() ?? '',
+              );
+              final payload = parameters['payload'];
+              if (targetComm == null || _activeMode != 'Transmit') {
+                throw StateError('Active transmitter and target_comm required');
+              }
+              final oldNode = _nodeForComm(_sessionComm!);
+              final targetNode = _nodeForComm(targetComm);
+              final nodeId = _sessionNodeId;
+              if (targetNode == null || oldNode == null) {
+                throw StateError('Target is not part of the active peer');
+              }
+              if (!await _requestReceiverMigration(targetComm)) {
+                throw StateError('Receiver declined migration');
+              }
+              await _stopWatcher();
+              await _startSession(
+                'Transmit',
+                targetNode,
+                e2ePayload: payload == null
+                    ? null
+                    : Uint8List.fromList(utf8.encode(payload)),
+              );
+              if (!_isStreaming || _sessionComm != targetComm) {
+                await _requestReceiverMigration(
+                  _commForNode(oldNode),
+                  peerNodeId: nodeId,
+                );
+                await _startSession(
+                  'Transmit',
+                  oldNode,
+                  e2ePayload: payload == null
+                      ? null
+                      : Uint8List.fromList(utf8.encode(payload)),
+                );
+                throw StateError('Transmitter failed after receiver migration');
+              }
+              return developer.ServiceExtensionResponse.result(
+                jsonEncode({'ok': true, 'comm': _sessionComm}),
               );
             case 'state':
               final interfaces = await NetworkInterface.list(
@@ -287,12 +374,32 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
                       .expand((interface) => interface.addresses)
                       .map((address) => address.address)
                       .toList(),
+                  'localPort': _isDiscovering ? _peerDiscovery.port : null,
                   'peers': _peerPickerItems()
                       .map(
                         (node) => {
                           'id': node.id,
                           'address': node.address,
                           'transport': node.transport,
+                          'nodeId': node.nodeId,
+                        },
+                      )
+                      .toList(),
+                  'devices': _peerDevices()
+                      .map(
+                        (device) => {
+                          'key': device.key,
+                          'name': device.displayName,
+                          'channels': device.channels
+                              .map(
+                                (node) => {
+                                  'transport': node.transport,
+                                  'address': node.address,
+                                  'port': node.port,
+                                  'nodeId': node.nodeId,
+                                },
+                              )
+                              .toList(),
                         },
                       )
                       .toList(),
@@ -314,6 +421,310 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
           );
         }
       });
+    }
+  }
+
+  Future<Map<String, dynamic>> _handlePeerControlRequest(
+    Map<String, dynamic> request,
+  ) async {
+    if (request['action'] == 'handover') {
+      final peerNodeId = request['node_id']?.toString();
+      final targetComm = int.tryParse(request['target_comm']?.toString() ?? '');
+      if (!_isStreaming || _activeMode != 'Transmit') {
+        return {'ready': false, 'reason': 'transmitter is not active'};
+      }
+      if (peerNodeId == null ||
+          _sessionNodeId == null ||
+          peerNodeId != _sessionNodeId) {
+        return {'ready': false, 'reason': 'peer node identity mismatch'};
+      }
+      if (targetComm == null || _nodeForComm(targetComm) == null) {
+        return {
+          'ready': false,
+          'reason': 'target transport is not verified for this peer',
+        };
+      }
+      _logEvent(
+        '[Recovery] Receiver requested peer-wide cutover to '
+        '${_commLabel(targetComm)}.',
+      );
+      final ready = await _coordinatedHandover(
+        targetComm,
+        reason: 'receiver detected link failure',
+      );
+      return {
+        'ready': ready,
+        'active_comm': _sessionComm,
+        'reason': ready ? null : 'coordinated handover failed',
+      };
+    }
+    if (request['action'] != 'migrate') {
+      return {'ready': false, 'reason': 'unsupported action'};
+    }
+    final senderNodeId = request['node_id']?.toString();
+    final targetComm = int.tryParse(request['target_comm']?.toString() ?? '');
+    if (!_isStreaming || _activeMode != 'Receive') {
+      return {'ready': false, 'reason': 'receiver is not active'};
+    }
+    if (senderNodeId == null ||
+        _sessionNodeId == null ||
+        senderNodeId != _sessionNodeId) {
+      return {'ready': false, 'reason': 'peer node identity mismatch'};
+    }
+    if (targetComm == null) {
+      return {'ready': false, 'reason': 'invalid target transport'};
+    }
+    final target = _nodeForComm(targetComm);
+    if (target == null) {
+      return {
+        'ready': false,
+        'reason': 'target transport is not verified for this peer',
+      };
+    }
+
+    _logEvent(
+      '[Migration] Peer requested receiver cutover to '
+      '${_commLabel(targetComm)}.',
+    );
+    await _stopWatcher();
+    if (!mounted) {
+      return {'ready': false, 'reason': 'receiver closed'};
+    }
+    await _startSession('Receive', target);
+    return {
+      'ready': _isStreaming && _sessionComm == targetComm,
+      'active_comm': _sessionComm,
+      'reason': _isStreaming ? null : 'target receiver did not start',
+    };
+  }
+
+  Future<bool> _requestReceiverMigration(
+    int targetComm, {
+    String? peerNodeId,
+  }) async {
+    final nodeId = peerNodeId ?? _sessionNodeId;
+    if (nodeId == null) return false;
+    final controlNodes =
+        samePeerChannels(_peerPickerItems(), nodeId)
+            .where((node) => node.port > 0 && node.status == 'available')
+            .toList()
+          ..sort((left, right) {
+            int priority(DiscoveredNode node) {
+              if (_nodeMatchesComm(node, mlrcCommUsb)) return 0;
+              if (_nodeMatchesComm(node, mlrcCommBluetooth)) return 1;
+              return 2;
+            }
+
+            return priority(left).compareTo(priority(right));
+          });
+    if (controlNodes.isEmpty) {
+      _logEvent(
+        '[Migration] No identity-verified control endpoint is available '
+        'for the active peer.',
+      );
+      return false;
+    }
+
+    Object? lastError;
+    for (final controlNode in controlNodes) {
+      try {
+        final response = await sendPeerControlRequest(controlNode, {
+          'action': 'migrate',
+          'node_id': (await _localIdentity).nodeId,
+          'target_comm': targetComm,
+        }, timeout: const Duration(seconds: 2));
+        if (response['ready'] == true) return true;
+        _logEvent(
+          '[Migration] Receiver declined cutover to ${_commLabel(targetComm)}: '
+          '${response['reason']}.',
+        );
+        return false;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    _logEvent(
+      '[Migration] Could not contact the receiver to coordinate handover: '
+      '$lastError',
+    );
+    return false;
+  }
+
+  Future<bool> _requestSenderHandover(int targetComm) async {
+    final nodeId = _sessionNodeId;
+    if (nodeId == null) return false;
+    Object? lastError;
+    final controlNodes =
+        samePeerChannels(_peerPickerItems(), nodeId)
+            .where((node) => node.port > 0 && node.status == 'available')
+            .toList()
+          ..sort((left, right) {
+            int priority(DiscoveredNode node) =>
+                _nodeMatchesComm(node, mlrcCommUsb) ? 0 : 1;
+            return priority(left).compareTo(priority(right));
+          });
+    for (final controlNode in controlNodes) {
+      try {
+        final response = await sendPeerControlRequest(controlNode, {
+          'action': 'handover',
+          'node_id': (await _localIdentity).nodeId,
+          'target_comm': targetComm,
+        }, timeout: const Duration(seconds: 8));
+        return response['ready'] == true;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    _logEvent(
+      '[Recovery] Could not ask the transmitter to hand over: $lastError',
+    );
+    return false;
+  }
+
+  int? _bestRecoveryComm(int failedComm) {
+    const preference = [mlrcCommUsb, mlrcCommWifi, mlrcCommBluetooth];
+    for (final comm in preference) {
+      if (comm != failedComm && _nodeForComm(comm) != null) {
+        return comm;
+      }
+    }
+    return null;
+  }
+
+  Future<bool> _coordinatedHandover(
+    int targetComm, {
+    required String reason,
+  }) async {
+    if (_recoveringTransport || !_isStreaming || _activeMode != 'Transmit') {
+      return false;
+    }
+    final oldComm = _sessionComm;
+    final oldNodeId = _sessionNodeId;
+    final continueTestSession = _sessionUsesTestPayload;
+    if (oldComm == null || oldNodeId == null || oldComm == targetComm) {
+      return false;
+    }
+    final oldNode =
+        _nodeForComm(oldComm) ??
+        (_sessionPeer != null && _commForNode(_sessionPeer!) == oldComm
+            ? _sessionPeer
+            : null);
+    final targetNode = _nodeForComm(targetComm);
+    if (oldNode == null || targetNode == null) {
+      _logEvent(
+        '[Recovery] $reason, but ${_commLabel(targetComm)} is not an '
+        'identity-verified channel for the active peer.',
+      );
+      return false;
+    }
+
+    _recoveringTransport = true;
+    try {
+      _logEvent(
+        '[Recovery] $reason; handing over ${_commLabel(oldComm)} -> '
+        '${_commLabel(targetComm)}.',
+      );
+      if (targetComm == mlrcCommBluetooth && Platform.isAndroid) {
+        try {
+          await _bluetoothChannel.invokeMethod<void>('startBtServer');
+        } on PlatformException catch (error) {
+          _logEvent(
+            '[Recovery] Could not arm the Android Bluetooth relay before '
+            'receiver cutover: ${error.message}.',
+          );
+          return false;
+        }
+      }
+      if (!await _requestReceiverMigration(targetComm, peerNodeId: oldNodeId)) {
+        if (targetComm == mlrcCommBluetooth &&
+            Platform.isAndroid &&
+            oldComm != mlrcCommBluetooth) {
+          await _bluetoothChannel.invokeMethod<void>('stopBt').catchError((
+            Object error,
+          ) {
+            AppLog.line('[Bluetooth] Could not stop failed relay arm: $error');
+          });
+        }
+        return false;
+      }
+      await _stopWatcher();
+      if (!mounted) return false;
+      setState(() {
+        _selectedPeerId = targetNode.peerKey;
+        _selectedComm = targetComm;
+      });
+      await _startSession(
+        'Transmit',
+        targetNode,
+        e2ePayload: continueTestSession
+            ? Uint8List.fromList(utf8.encode('MLRC-E2E-HANDOVER'))
+            : null,
+      );
+      if (_isStreaming && _sessionComm == targetComm) {
+        try {
+          _rustTransport?.forceVideoKeyframe();
+        } catch (_) {
+          // The next GOP carries a keyframe even if forcing one is unavailable.
+        }
+        _logEvent('[Recovery] Session is active on ${_commLabel(targetComm)}.');
+        return true;
+      }
+
+      _logEvent(
+        '[Recovery] ${_commLabel(targetComm)} failed to start; rolling the '
+        'receiver back to ${_commLabel(oldComm)}.',
+      );
+      await _requestReceiverMigration(oldComm, peerNodeId: oldNodeId);
+      if (mounted) {
+        setState(() {
+          _selectedPeerId = oldNode.peerKey;
+          _selectedComm = oldComm;
+        });
+        await _startSession(
+          'Transmit',
+          oldNode,
+          e2ePayload: continueTestSession
+              ? Uint8List.fromList(utf8.encode('MLRC-E2E-HANDOVER-ROLLBACK'))
+              : null,
+        );
+      }
+      return false;
+    } finally {
+      _recoveringTransport = false;
+    }
+  }
+
+  Future<void> _recoverFromTransportFailure(String errorText) async {
+    if (_recoveringTransport || !_isStreaming) return;
+    final failedComm = _sessionComm;
+    if (failedComm == null) return;
+    final target = _bestRecoveryComm(failedComm);
+    if (target == null) {
+      await _stopWatcher();
+      _logEvent('[Network error] No verified fallback channel: $errorText');
+      return;
+    }
+
+    final bool recovered;
+    if (_activeMode == 'Transmit') {
+      recovered = await _coordinatedHandover(
+        target,
+        reason: 'transport worker failed ($errorText)',
+      );
+    } else {
+      _recoveringTransport = true;
+      try {
+        recovered = await _requestSenderHandover(target);
+      } finally {
+        _recoveringTransport = false;
+      }
+    }
+    if (!recovered && _isStreaming && !_recoveringTransport) {
+      await _stopWatcher();
+      _logEvent(
+        '[Network error] ${_commLabel(failedComm)} failed and handover to '
+        '${_commLabel(target)} did not complete: $errorText',
+      );
     }
   }
 
@@ -513,15 +924,29 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
         }
         final failures = await setupAdbUsbTunnels(device.serial);
         if (failures.isEmpty) {
-          seeded.add(
-            DiscoveredNode(
-              id: 'USB ${device.description}',
-              address: '127.0.0.1',
-              transport: 'USB (ADB tunnel)',
-              port: LocalPeerDiscovery.usbTunnelPresencePort,
-              allAddresses: const ['127.0.0.1'],
-            ),
+          var usbNode = DiscoveredNode(
+            id: 'USB ${device.description}',
+            address: '127.0.0.1',
+            transport: 'USB (ADB tunnel)',
+            port: LocalPeerDiscovery.usbTunnelPresencePort,
+            allAddresses: const ['127.0.0.1'],
           );
+          try {
+            final reachability = await verifyPeerReachability(usbNode);
+            usbNode = DiscoveredNode(
+              id: usbNode.id,
+              address: reachability.address,
+              transport: usbNode.transport,
+              port: usbNode.port,
+              allAddresses: usbNode.allAddresses,
+              nodeId: reachability.identity.nodeId,
+              displayName: reachability.identity.displayName,
+            );
+          } catch (_) {
+            // Android may not have discovery active yet. Keep the tunnel as an
+            // unresolved channel; the session handshake will identify it.
+          }
+          seeded.add(usbNode);
           _logEvent(
             '[USB] Tunnelled "${device.description}" across the cable: '
             'frames travel through 127.0.0.1:${LocalPeerDiscovery.usbTunnelDataPort} '
@@ -538,15 +963,21 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
         }
         final address = await findAdbWlan4Address(device.serial);
         if (address != null) {
-          seeded.add(
-            DiscoveredNode(
-              id: 'ADB Wi-Fi ${device.description}',
-              address: address,
-              transport: 'ADB-seeded (Wi-Fi path)',
-              port: LocalPeerDiscovery.fixedPresencePort,
-              allAddresses: [address],
-            ),
+          var wifiNode = DiscoveredNode(
+            id: 'ADB Wi-Fi ${device.description}',
+            address: address,
+            transport: 'ADB-seeded (Wi-Fi path)',
+            port: LocalPeerDiscovery.fixedPresencePort,
+            allAddresses: [address],
           );
+          try {
+            final reachability = await verifyPeerReachability(wifiNode);
+            wifiNode = wifiNode.withIdentity(reachability.identity);
+          } catch (_) {
+            // Leave it unresolved until mDNS or a session handshake confirms
+            // the identity. Never group by the ADB model description.
+          }
+          seeded.add(wifiNode);
         }
       }
       if (mounted) {
@@ -674,19 +1105,112 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
   /// example, both Wi-Fi discovery and ADB tunnel data use 127.0.0.1).
   List<DiscoveredNode> _peerPickerItems() {
     final seenPeers = <String>{};
-    return [..._networkNodes, ..._adbNodes, ..._btNodes].where((node) {
-      if (node.address == 'IPv4 address unavailable') {
-        return true;
-      }
-      return seenPeers.add('${node.transport}|${node.address}');
-    }).toList();
+    return [..._networkNodes, ..._adbNodes, ..._btNodes]
+        .map((node) => applyPeerIdentityBinding(node, _peerIdentityBindings))
+        .where((node) {
+          if (node.address == 'IPv4 address unavailable') {
+            return true;
+          }
+          return seenPeers.add('${node.transport}|${node.address}');
+        })
+        .toList();
   }
 
-  String _nodeLabel(DiscoveredNode node) {
-    if (node.transport == _btTransportName) {
-      return '${node.id} - Bluetooth - ${node.address}';
-    }
-    return '${node.id} - ${node.transport} - ${node.address}:${node.port}';
+  List<PeerDevice> _peerDevices() => groupPeerNodes(_peerPickerItems());
+
+  int _commForNode(DiscoveredNode node) {
+    if (node.transport == _usbTransportName) return mlrcCommUsb;
+    if (node.transport == _btTransportName) return mlrcCommBluetooth;
+    return mlrcCommWifi;
+  }
+
+  DiscoveredNode? _selectedTransportNode() {
+    final matching = _peerDevices()
+        .where((candidate) => candidate.key == _selectedPeerId)
+        .toList();
+    if (matching.isEmpty) return null;
+    final channels = matching.first.channels
+        .where((node) => _commForNode(node) == _selectedComm)
+        .toList();
+    return channels.isEmpty ? matching.first.channels.first : channels.first;
+  }
+
+  void _selectDevice(String peerKey) {
+    final device = _peerDevices().firstWhere(
+      (candidate) => candidate.key == peerKey,
+    );
+    final preferred = device.channels
+        .where((node) => _commForNode(node) == _selectedComm)
+        .toList();
+    setState(() {
+      _selectedPeerId = peerKey;
+      _selectedComm = preferred.isEmpty
+          ? _commForNode(device.channels.first)
+          : _selectedComm;
+    });
+  }
+
+  Widget _buildDevicePicker() {
+    final devices = _peerDevices();
+    return DropdownButtonFormField<String>(
+      key: ValueKey(_selectedPeerId),
+      initialValue: _selectedPeerId,
+      decoration: const InputDecoration(
+        isDense: true,
+        border: OutlineInputBorder(),
+      ),
+      hint: const Text('Select a discovered device'),
+      items: devices
+          .map(
+            (device) => DropdownMenuItem(
+              value: device.key,
+              child: Text(
+                device.key.startsWith('unresolved:')
+                    ? '${device.displayName} · identity pending'
+                    : '${device.displayName} · ${device.key.substring(0, 8)}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          )
+          .toList(),
+      onChanged: _isStreaming
+          ? null
+          : (peerId) {
+              if (peerId != null) _selectDevice(peerId);
+            },
+    );
+  }
+
+  Widget _buildChannelPicker() {
+    final matching = _peerDevices()
+        .where((candidate) => candidate.key == _selectedPeerId)
+        .toList();
+    if (matching.isEmpty) return const SizedBox();
+    final device = matching.first;
+    final channels = {
+      for (final node in device.channels) _commForNode(node): node.transport,
+    };
+    return DropdownButtonFormField<int>(
+      key: ValueKey('${device.key}:$_selectedComm'),
+      initialValue: _selectedComm,
+      decoration: const InputDecoration(
+        labelText: 'Transport',
+        isDense: true,
+        border: OutlineInputBorder(),
+      ),
+      items: channels.entries
+          .map(
+            (entry) =>
+                DropdownMenuItem(value: entry.key, child: Text(entry.value)),
+          )
+          .toList(),
+      onChanged: _isStreaming
+          ? null
+          : (comm) {
+              if (comm != null) setState(() => _selectedComm = comm);
+            },
+    );
   }
 
   void _addManualPeer() {
@@ -712,7 +1236,8 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
           ..._btNodes.where((existing) => existing.address != mac),
           node,
         ];
-        _selectedPeerId = node.id;
+        _selectedPeerId = node.peerKey;
+        _selectedComm = mlrcCommBluetooth;
       });
       _logEvent(
         '[Manual] Added Bluetooth peer "$mac". Pair the phone in Windows '
@@ -723,7 +1248,10 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
     try {
       final node = _peerDiscovery.addManualNode(raw);
       _manualAddressController.clear();
-      setState(() => _selectedPeerId = node.id);
+      setState(() {
+        _selectedPeerId = node.peerKey;
+        _selectedComm = mlrcCommWifi;
+      });
       _logEvent(
         '[Manual] Added "${node.id}" at ${node.address}:${node.port} and '
         'selected it. Press Start Transmitting or Start Receiving to '
@@ -737,7 +1265,10 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
   void _addUsbHostPeer() {
     try {
       final node = _peerDiscovery.addUsbTunnelNode();
-      setState(() => _selectedPeerId = node.id);
+      setState(() {
+        _selectedPeerId = node.peerKey;
+        _selectedComm = mlrcCommUsb;
+      });
       _logEvent(
         '[USB] Added "${node.id}" at 127.0.0.1:${node.port}. While peer '
         'discovery runs, the phone probes the adb-reverse tunnel through '
@@ -770,13 +1301,7 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
       return;
     }
 
-    DiscoveredNode? peer;
-    for (final node in [..._networkNodes, ..._adbNodes, ..._btNodes]) {
-      if (node.id == _selectedPeerId) {
-        peer = node;
-        break;
-      }
-    }
+    final peer = _selectedTransportNode();
     if (peer == null) {
       _logEvent('[Network error] Select a discovered peer before connecting.');
       return;
@@ -792,6 +1317,13 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
     DiscoveredNode peer, {
     Uint8List? e2ePayload,
   }) async {
+    if (peer.status != 'available') {
+      _logEvent(
+        '[Network error] "${peer.id}" is currently unavailable. Rediscover '
+        'the peer or select another transport.',
+      );
+      return;
+    }
     final viaUsbTunnel = peer.transport == _usbTransportName;
     final viaBluetooth = peer.transport == _btTransportName;
     final int comm;
@@ -861,7 +1393,19 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
       );
       String reachableAddress;
       try {
-        reachableAddress = await verifyPeerReachability(peer);
+        final reachability = await verifyPeerReachability(peer);
+        reachableAddress = reachability.address;
+        _learnPeerIdentity(peer, reachability.identity);
+        peer = DiscoveredNode(
+          id: peer.id,
+          address: peer.address,
+          transport: peer.transport,
+          port: peer.port,
+          status: peer.status,
+          allAddresses: peer.allAddresses,
+          nodeId: reachability.identity.nodeId,
+          displayName: reachability.identity.displayName,
+        );
       } catch (error) {
         if (viaUsbTunnel) {
           _logEvent(
@@ -894,6 +1438,8 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
           port: peer.port,
           status: peer.status,
           allAddresses: peer.allAddresses,
+          nodeId: peer.nodeId,
+          displayName: peer.displayName,
         );
       }
       _logEvent(
@@ -949,6 +1495,22 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
           tunnel: viaUsbTunnel,
         );
       }
+      if (viaBluetooth) {
+        final identityFrame = encodeIdentityFrame(await _localIdentity);
+        transport.sendFrame(identityFrame);
+        _bluetoothHeartbeatTimer = Timer.periodic(const Duration(seconds: 2), (
+          _,
+        ) {
+          try {
+            if (_rustTransport == transport && _isStreaming) {
+              transport.sendFrame(identityFrame);
+            }
+          } catch (_) {
+            // Reconnect backpressure is recoverable; data/liveness polling
+            // continues and the next heartbeat retries.
+          }
+        });
+      }
       _logEvent(
         '[Transport] ${mode == 'Transmit' ? 'Transmitter' : 'Receiver'} '
         'session active: '
@@ -960,6 +1522,9 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
         _activeMode = mode;
         _sessionComm = comm;
         _sessionPeerId = peer.id;
+        _sessionNodeId = peer.nodeId;
+        _sessionPeer = peer;
+        _sessionUsesTestPayload = e2ePayload != null;
       });
       _lastLoggedSentBytes = 0;
       _receiveStartedAt = mode == 'Receive' ? DateTime.now() : null;
@@ -1046,8 +1611,17 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
       }
     } catch (error) {
       if (mounted) {
+        Object? workerError;
+        try {
+          _rustTransport?.pollFrame();
+        } catch (pollError) {
+          workerError = pollError;
+        }
         await _stopWatcher();
-        _logEvent('[Network error] Could not start $mode: $error');
+        _logEvent(
+          '[Network error] Could not start $mode: '
+          '${workerError ?? error}',
+        );
       }
     }
   }
@@ -1118,6 +1692,8 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
     _streamTimer = null;
     _policyTimer?.cancel();
     _policyTimer = null;
+    _bluetoothHeartbeatTimer?.cancel();
+    _bluetoothHeartbeatTimer = null;
     _queueFullLogged = false;
     _captureErrorLogged = false;
     _videoTxActive = false;
@@ -1125,6 +1701,9 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
     final wasBluetooth = _sessionComm == mlrcCommBluetooth;
     _sessionComm = null;
     _sessionPeerId = null;
+    _sessionNodeId = null;
+    _sessionPeer = null;
+    _sessionUsesTestPayload = false;
     _rustTransport?.stop();
     _rustTransport = null;
     if (wasBluetooth && Platform.isAndroid) {
@@ -1169,6 +1748,11 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
       final frame = transport.pollFrame();
       if (frame != null) {
         if (!mounted) return;
+        final identity = parseIdentityFrame(frame);
+        if (identity != null) {
+          _learnPeerIdentity(peer, identity);
+          return;
+        }
         _receiveStartedAt = DateTime.now();
         _loggedReceiveTimeout = false;
         _receivedFrameCount += 1;
@@ -1192,6 +1776,7 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
             );
           });
         }
+
         // One log line per second keeps the terminal readable at video rate.
         if (DateTime.now().difference(_lastFrameLogAt) >=
             const Duration(seconds: 1)) {
@@ -1201,6 +1786,7 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
           );
         }
       }
+
       if (mode == 'Transmit') {
         final acknowledgedBytes = transport.acknowledgedBytes;
         if (acknowledgedBytes > _lastLoggedSentBytes) {
@@ -1213,6 +1799,18 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
         }
       } else {
         final startedAt = _receiveStartedAt;
+        if (startedAt != null) {
+          final silentFor = DateTime.now().difference(startedAt);
+          if (silentFor >= const Duration(seconds: 12) &&
+              !_recoveringTransport) {
+            _logEvent(
+              '[Recovery] No $_transportLabel frame for '
+              '${silentFor.inSeconds} seconds; requesting a peer handover.',
+            );
+            unawaited(_recoverFromTransportFailure('receive path is silent'));
+            return;
+          }
+        }
         if (!_loggedReceiveTimeout &&
             startedAt != null &&
             DateTime.now().difference(startedAt) >=
@@ -1224,9 +1822,52 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
         }
       }
     } catch (error) {
-      unawaited(_stopWatcher());
       _logEvent(
         '[Network error] $_transportLabel $mode session failed: $error',
+      );
+      unawaited(_recoverFromTransportFailure(error.toString()));
+    }
+  }
+
+  void _learnPeerIdentity(
+    DiscoveredNode peer,
+    PeerIdentityAnnouncement identity,
+  ) {
+    final newlyResolved =
+        _peerIdentityBindings[peerEndpointBindingKey(peer)]?.nodeId !=
+            identity.nodeId ||
+        _sessionNodeId != identity.nodeId;
+    setState(() {
+      List<DiscoveredNode> update(List<DiscoveredNode> nodes) => nodes
+          .map(
+            (node) => node.id == peer.id ? node.withIdentity(identity) : node,
+          )
+          .toList(growable: false);
+
+      _networkNodes = update(_networkNodes);
+      _adbNodes = update(_adbNodes);
+      _btNodes = update(_btNodes);
+      _peerIdentityBindings = {
+        ..._peerIdentityBindings,
+        peerEndpointBindingKey(peer): identity,
+      };
+      if (_sessionPeerId == peer.id) {
+        _sessionNodeId = identity.nodeId;
+      }
+      _selectedPeerId = identity.nodeId;
+    });
+    if (newlyResolved) {
+      unawaited(
+        PeerIdentity.saveEndpointBinding(
+          peerEndpointBindingKey(peer),
+          identity,
+        ).catchError((Object error) {
+          AppLog.line('[Identity] Could not persist peer binding: $error');
+        }),
+      );
+      _logEvent(
+        '[Identity] Resolved "${peer.id}" as '
+        '${identity.displayName} (${identity.nodeId.substring(0, 8)}).',
       );
     }
   }
@@ -1294,16 +1935,11 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
   }
 
   DiscoveredNode? _nodeForComm(int comm) {
-    final all = [..._networkNodes, ..._adbNodes, ..._btNodes];
-    // Prefer the peer backing the picker selection or the live session.
-    for (final node in all) {
-      if ((node.id == _selectedPeerId || node.id == _sessionPeerId) &&
-          _nodeMatchesComm(node, comm)) {
+    if (_sessionNodeId == null) return null;
+    for (final node in samePeerChannels(_peerPickerItems(), _sessionNodeId!)) {
+      if (node.status == 'available' && _nodeMatchesComm(node, comm)) {
         return node;
       }
-    }
-    for (final node in all) {
-      if (_nodeMatchesComm(node, comm)) return node;
     }
     return null;
   }
@@ -1344,9 +1980,25 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
           metrics: currentMetrics,
         ),
       ];
-      // Cross-transport handover stays disabled until candidates are tied to
-      // the same device identity and measured. A paired Bluetooth headset is
-      // discoverable but is not a valid fallback target for the selected peer.
+      if (_sessionNodeId != null) {
+        for (final other in const [
+          mlrcCommWifi,
+          mlrcCommUsb,
+          mlrcCommBluetooth,
+        ]) {
+          if (other == comm || _nodeForComm(other) == null) continue;
+          final metrics = _linkMetricsByComm[other];
+          candidates.add(
+            PolicyCandidate(
+              comm: other,
+              state: metrics == null
+                  ? mlrcCandidatePrior
+                  : mlrcCandidateMeasured,
+              metrics: metrics,
+            ),
+          );
+        }
+      }
 
       final PolicyDecision decision;
       try {
@@ -1421,48 +2073,19 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
         );
         return;
       }
-      final fallbackNode = _nodeForComm(comm);
       _logEvent(
         '[Policy] ${decision.reason} Handing over from ${_commLabel(comm)} '
         'to ${_commLabel(target)} ("${node.id}").',
       );
-      setState(() => _selectedPeerId = node.id);
-      await _stopWatcher();
-      if (!mounted) return;
-      await _startSession('Transmit', node);
-      if (_isStreaming && _sessionComm == target) {
-        try {
-          _rustTransport?.forceVideoKeyframe();
-        } catch (_) {
-          // Encoder may have failed to arm; the still fallback covers this.
-        }
-        return;
-      }
-      // The handover never came up (the candidate vanished at the last
-      // moment, e.g. a phantom USB node without the cable). Do not strand
-      // the user: resume the previous transport on its old peer. Rust's
-      // switch dwell (6 s) keeps this from oscillating.
-      _logEvent(
-        '[Policy] The handover to ${_commLabel(target)} did not come up. '
-        'Trying to resume ${_commLabel(comm)} on the previous peer.',
+      final handedOver = await _coordinatedHandover(
+        target,
+        reason: decision.reason,
       );
-      if (fallbackNode == null) {
+      if (!handedOver) {
         _logEvent(
-          '[Policy] No peer is left for ${_commLabel(comm)}; the session '
-          'is stopped. Select a peer and start transmitting again.',
+          '[Policy] Receiver or transmitter did not complete the handover '
+          'to ${_commLabel(target)}; the previous channel was restored.',
         );
-        return;
-      }
-      if (!mounted) return;
-      setState(() => _selectedPeerId = fallbackNode.id);
-      await _startSession('Transmit', fallbackNode);
-      if (_isStreaming) {
-        try {
-          _rustTransport?.forceVideoKeyframe();
-        } catch (_) {
-          // Same as above: the next GOP carries a keyframe anyway.
-        }
-        _logEvent('[Policy] Session restored on ${_commLabel(comm)}.');
       }
     } finally {
       _policyBusy = false;
@@ -1569,31 +2192,11 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
                           'Start discovery, then select a Wi-Fi, USB, or Bluetooth peer.',
                           style: TextStyle(color: Colors.white60, fontSize: 12),
                         )
-                      else
-                        DropdownButtonFormField<String>(
-                          key: ValueKey(_selectedPeerId),
-                          initialValue: _selectedPeerId,
-                          decoration: const InputDecoration(
-                            isDense: true,
-                            border: OutlineInputBorder(),
-                          ),
-                          hint: const Text('Select a discovered peer'),
-                          items: _peerPickerItems()
-                              .map(
-                                (node) => DropdownMenuItem(
-                                  value: node.id,
-                                  child: Text(
-                                    _nodeLabel(node),
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                ),
-                              )
-                              .toList(),
-                          onChanged: _isStreaming
-                              ? null
-                              : (peerId) =>
-                                    setState(() => _selectedPeerId = peerId),
-                        ),
+                      else ...[
+                        _buildDevicePicker(),
+                        const SizedBox(height: 8),
+                        _buildChannelPicker(),
+                      ],
                       Row(
                         children: [
                           Expanded(
@@ -2098,31 +2701,11 @@ class _TerminalDashboardState extends State<TerminalDashboard> {
                   'Start discovery, then select a Wi-Fi, USB, or Bluetooth peer.',
                   style: TextStyle(color: Colors.white60, fontSize: 12),
                 )
-              else
-                DropdownButtonFormField<String>(
-                  key: ValueKey(_selectedPeerId),
-                  initialValue: _selectedPeerId,
-                  decoration: const InputDecoration(
-                    isDense: true,
-                    border: OutlineInputBorder(),
-                  ),
-                  hint: const Text('Select a discovered peer'),
-                  items: _peerPickerItems()
-                      .map(
-                        (node) => DropdownMenuItem(
-                          value: node.id,
-                          child: Text(
-                            _nodeLabel(node),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
-                      )
-                      .toList(),
-                  onChanged: _isStreaming
-                      ? null
-                      : (peerId) => setState(() => _selectedPeerId = peerId),
-                ),
+              else ...[
+                _buildDevicePicker(),
+                const SizedBox(height: 8),
+                _buildChannelPicker(),
+              ],
               Row(
                 children: [
                   Expanded(

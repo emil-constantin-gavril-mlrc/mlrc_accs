@@ -187,13 +187,13 @@ impl TunnelTransport {
         }
         if self.stream.is_none() {
             if self.listener.is_some() {
-                return Err(BackendError::Transport(
-                    "this USB tunnel session is the receiving end; start Transmit on the peer \
-                     first so it connects over the tunnel"
-                        .to_owned(),
-                ));
+                self.next_stream()?;
+                if self.stream.is_none() {
+                    return Err(BackendError::Io(io::Error::from(io::ErrorKind::WouldBlock)));
+                }
+            } else {
+                self.next_stream()?;
             }
-            self.next_stream()?;
         }
         let Some(stream) = self.stream.as_mut() else {
             return Err(BackendError::Transport(

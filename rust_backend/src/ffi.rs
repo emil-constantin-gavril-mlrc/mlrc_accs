@@ -173,25 +173,84 @@ fn run_worker(
     acknowledged_bytes: Arc<AtomicUsize>,
     link_stats: Arc<Mutex<LinkMetrics>>,
 ) {
+    let bidirectional_control = watcher.communication_type() == CommType::Bluetooth;
     match mode {
         OperationMode::Transmit => {
+            let mut pending_frame = None;
             while !stopped.load(Ordering::Acquire) {
-                match outgoing.recv_timeout(RECEIVE_TIMEOUT) {
-                    Ok(frame) => {
-                        if let Err(error) = watcher.transmit(&frame) {
+                let frame = match pending_frame.take() {
+                    Some(frame) => Some(frame),
+                    None => match outgoing.recv_timeout(RECEIVE_TIMEOUT) {
+                        Ok(frame) => Some(frame),
+                        Err(mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    },
+                };
+                if let Some(frame) = frame {
+                    match watcher.transmit(&frame) {
+                        Ok(()) => {
+                            acknowledged_bytes.fetch_add(frame.len(), Ordering::Relaxed);
+                        }
+                        Err(BackendError::Io(error))
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            pending_frame = Some(frame);
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(error) => {
                             deliver(&incoming, Err(error.to_string()), &stopped);
                             return;
                         }
-                        acknowledged_bytes.fetch_add(frame.len(), Ordering::Relaxed);
                     }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 }
                 refresh_metrics(&link_stats, &watcher);
+                if bidirectional_control {
+                    match watcher.receive_control() {
+                        Ok(frame) => {
+                            deliver(&incoming, Ok(frame), &stopped);
+                        }
+                        Err(BackendError::Io(error))
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) => {}
+                        Err(error) => {
+                            deliver(&incoming, Err(error.to_string()), &stopped);
+                            return;
+                        }
+                    }
+                }
             }
         }
         OperationMode::Receive => {
+            let mut pending_control: Option<Vec<u8>> = None;
             while !stopped.load(Ordering::Acquire) {
+                if bidirectional_control && pending_control.is_none() {
+                    match outgoing.try_recv() {
+                        Ok(frame) => pending_control = Some(frame),
+                        Err(TryRecvError::Empty) => {}
+                        Err(TryRecvError::Disconnected) => return,
+                    }
+                }
+                if bidirectional_control {
+                    if let Some(frame) = pending_control.as_deref() {
+                        match watcher.send_control(frame) {
+                            Ok(()) => pending_control = None,
+                            Err(BackendError::Io(error))
+                                if matches!(
+                                    error.kind(),
+                                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                                ) => {}
+                            Err(error) => {
+                                deliver(&incoming, Err(error.to_string()), &stopped);
+                                return;
+                            }
+                        }
+                    }
+                }
                 match watcher.receive() {
                     Ok(frame) => deliver(&incoming, Ok(frame), &stopped),
                     Err(BackendError::Io(error))
@@ -222,15 +281,31 @@ fn spawn_watcher(watcher: Watcher, mode: OperationMode) -> *mut FfiWatcher {
     let link_metrics = Arc::new(Mutex::new(LinkMetrics::default()));
     let worker_link_metrics = Arc::clone(&link_metrics);
     let worker = thread::spawn(move || {
-        run_worker(
-            watcher,
-            mode,
-            outgoing_receiver,
-            incoming_sender,
-            worker_stopped,
-            worker_acknowledged_bytes,
-            worker_link_metrics,
-        )
+        let panic_sender = incoming_sender.clone();
+        let panic_stopped = Arc::clone(&worker_stopped);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_worker(
+                watcher,
+                mode,
+                outgoing_receiver,
+                incoming_sender,
+                worker_stopped,
+                worker_acknowledged_bytes,
+                worker_link_metrics,
+            )
+        }));
+        if let Err(payload) = outcome {
+            let detail = payload
+                .downcast_ref::<&str>()
+                .map(|message| message.to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_owned());
+            deliver(
+                &panic_sender,
+                Err(format!("transport worker panicked: {detail}")),
+                &panic_stopped,
+            );
+        }
     });
 
     Box::into_raw(Box::new(FfiWatcher {

@@ -231,6 +231,16 @@ impl Watcher {
         self.transport.receive()
     }
 
+    #[doc(hidden)]
+    pub fn send_control(&mut self, frame: &[u8]) -> Result<(), BackendError> {
+        self.transport.send(frame)
+    }
+
+    #[doc(hidden)]
+    pub fn receive_control(&mut self) -> Result<Vec<u8>, BackendError> {
+        self.transport.receive()
+    }
+
     /// Link-quality measurements for the fallback policy.
     pub fn link_metrics(&self) -> LinkMetrics {
         self.transport.link_metrics()

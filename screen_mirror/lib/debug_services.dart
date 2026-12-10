@@ -4,6 +4,8 @@ import 'dart:io';
 
 import 'package:bonsoir/bonsoir.dart';
 
+import 'peer_identity.dart';
+
 class DiscoveredNode {
   const DiscoveredNode({
     required this.id,
@@ -12,6 +14,8 @@ class DiscoveredNode {
     required this.port,
     this.status = 'available',
     this.allAddresses = const [],
+    this.nodeId,
+    this.displayName,
   });
 
   final String id;
@@ -20,6 +24,81 @@ class DiscoveredNode {
   final int port;
   final String status;
   final List<String> allAddresses;
+  final String? nodeId;
+  final String? displayName;
+
+  String get peerKey =>
+      nodeId ?? 'unresolved:$transport:$address:${displayName ?? id}';
+
+  DiscoveredNode withIdentity(PeerIdentityAnnouncement identity) =>
+      DiscoveredNode(
+        id: id,
+        address: address,
+        transport: transport,
+        port: port,
+        status: status,
+        allAddresses: allAddresses,
+        nodeId: identity.nodeId,
+        displayName: identity.displayName,
+      );
+}
+
+class PeerDevice {
+  const PeerDevice({
+    required this.key,
+    required this.displayName,
+    required this.channels,
+  });
+
+  final String key;
+  final String displayName;
+  final List<DiscoveredNode> channels;
+}
+
+List<PeerDevice> groupPeerNodes(List<DiscoveredNode> nodes) {
+  final grouped = <String, List<DiscoveredNode>>{};
+  for (final node in nodes) {
+    grouped.putIfAbsent(node.peerKey, () => []).add(node);
+  }
+
+  return grouped.entries.map((entry) {
+    final named = entry.value
+        .where(
+          (node) => node.displayName != null && node.displayName!.isNotEmpty,
+        )
+        .toList();
+    return PeerDevice(
+      key: entry.key,
+      displayName: named.isEmpty
+          ? entry.value.first.id
+          : named.first.displayName!,
+      channels: List<DiscoveredNode>.unmodifiable(entry.value),
+    );
+  }).toList();
+}
+
+List<DiscoveredNode> samePeerChannels(
+  List<DiscoveredNode> nodes,
+  String nodeId,
+) => nodes.where((node) => node.nodeId == nodeId).toList();
+
+String peerEndpointBindingKey(DiscoveredNode node) {
+  if (node.transport.contains('Bluetooth')) {
+    return 'bluetooth:${node.address.toUpperCase()}';
+  }
+  if (node.transport.contains('USB')) {
+    return 'usb:adb-tunnel';
+  }
+  return 'presence:${node.address}:${node.port}';
+}
+
+DiscoveredNode applyPeerIdentityBinding(
+  DiscoveredNode node,
+  Map<String, PeerIdentityAnnouncement> bindings,
+) {
+  if (node.nodeId != null) return node;
+  final binding = bindings[peerEndpointBindingKey(node)];
+  return binding == null ? node : node.withIdentity(binding);
 }
 
 /// Preference score for IPv4 addresses advertised via mDNS (lower is better).
@@ -61,7 +140,14 @@ bool isLocalPeerAddress(String address, Set<String> localAddresses) =>
 /// in advertised preference order and the first address that completes the
 /// handshake is returned; the caller must use that address for the transport
 /// session. Throws [SocketException] naming every failed candidate otherwise.
-Future<String> verifyPeerReachability(
+class PeerReachability {
+  const PeerReachability({required this.address, required this.identity});
+
+  final String address;
+  final PeerIdentityAnnouncement identity;
+}
+
+Future<PeerReachability> verifyPeerReachability(
   DiscoveredNode peer, {
   Duration timeout = const Duration(seconds: 2),
 }) async {
@@ -74,15 +160,11 @@ Future<String> verifyPeerReachability(
     try {
       socket = await Socket.connect(candidate, peer.port, timeout: timeout);
       final chunk = await socket.first.timeout(timeout);
-      final greeting = utf8.decode(chunk, allowMalformed: true).trim();
-      if (greeting != LocalPeerDiscovery.presenceGreeting) {
-        throw FormatException(
-          'answered "$greeting" instead of the presence greeting '
-          '"${LocalPeerDiscovery.presenceGreeting}"',
-        );
-      }
+      final identity = PeerIdentityAnnouncement.parse(
+        utf8.decode(chunk, allowMalformed: true).trim(),
+      );
       socket.destroy();
-      return candidate;
+      return PeerReachability(address: candidate, identity: identity);
     } catch (error) {
       socket?.destroy();
       final text = error is FormatException
@@ -94,6 +176,55 @@ Future<String> verifyPeerReachability(
   throw SocketException(
     'No advertised address completed the presence handshake on port '
     '${peer.port}: ${failures.join('; ')}',
+  );
+}
+
+Future<Map<String, dynamic>> sendPeerControlRequest(
+  DiscoveredNode peer,
+  Map<String, dynamic> request, {
+  Duration timeout = const Duration(seconds: 10),
+}) async {
+  final failures = <String>[];
+  final candidates = peer.allAddresses.isEmpty
+      ? [peer.address]
+      : peer.allAddresses;
+  for (final candidate in candidates) {
+    Socket? socket;
+    try {
+      socket = await Socket.connect(candidate, peer.port, timeout: timeout);
+      final lines = StreamIterator<String>(
+        utf8.decoder.bind(socket).transform(const LineSplitter()),
+      );
+      if (!await lines.moveNext().timeout(timeout)) {
+        throw const SocketException(
+          'presence endpoint closed without identity',
+        );
+      }
+      final identity = PeerIdentityAnnouncement.parse(lines.current);
+      if (peer.nodeId != null && peer.nodeId != identity.nodeId) {
+        throw StateError(
+          'control endpoint identifies a different node than $peer.nodeId',
+        );
+      }
+      socket.writeln(jsonEncode({'magic': 'MLRC-CTRL/2', ...request}));
+      await socket.flush();
+      if (!await lines.moveNext().timeout(timeout)) {
+        throw const SocketException('control endpoint closed without response');
+      }
+      final response = jsonDecode(lines.current);
+      if (response is! Map || response['magic'] != 'MLRC-CTRL-ACK/2') {
+        throw const FormatException('invalid control acknowledgement');
+      }
+      return Map<String, dynamic>.from(response);
+    } catch (error) {
+      failures.add('$candidate -> $error');
+    } finally {
+      await socket?.close();
+    }
+  }
+  throw StateError(
+    'No control endpoint for ${peer.displayName ?? peer.id} responded: '
+    '${failures.join('; ')}',
   );
 }
 
@@ -375,7 +506,11 @@ Future<List<String>> setupAdbUsbTunnels(String serial) async {
 }
 
 class LocalPeerDiscovery {
-  LocalPeerDiscovery({required this.onNodesChanged, required this.onError});
+  LocalPeerDiscovery({
+    required this.onNodesChanged,
+    required this.onError,
+    this.onControlRequest,
+  });
 
   static const _serviceType = '_mlrc-accs._tcp';
 
@@ -397,7 +532,7 @@ class LocalPeerDiscovery {
   /// Probers must see exactly this before trusting a peer: `adb reverse`
   /// sockets on the phone are accepted locally by adbd even when the cable
   /// path beyond them is dead, so connect() alone would be a phantom.
-  static const String presenceGreeting = 'MLRC-ACCS/1';
+  static const String presenceGreeting = 'MLRC-ACCS';
 
   /// Node id used for the loopback USB peer on Android (probe-managed and
   /// manual button addions share it).
@@ -413,7 +548,10 @@ class LocalPeerDiscovery {
 
   final void Function(List<DiscoveredNode> nodes) onNodesChanged;
   final void Function(Object error) onError;
+  final Future<Map<String, dynamic>> Function(Map<String, dynamic> request)?
+  onControlRequest;
   final Map<String, DiscoveredNode> _nodes = {};
+  PeerIdentity? _identity;
   final Set<String> _localIpv4Addresses = {};
 
   String? _serviceName;
@@ -504,7 +642,7 @@ class LocalPeerDiscovery {
       return;
     }
     _usbProbeInFlight = true;
-    var reachable = false;
+    PeerIdentityAnnouncement? identity;
     try {
       final socket = await Socket.connect(
         InternetAddress.loopbackIPv4,
@@ -518,39 +656,45 @@ class LocalPeerDiscovery {
       }
       try {
         final chunk = await socket.first.timeout(_usbProbeTimeout);
-        reachable =
-            utf8.decode(chunk, allowMalformed: true).trim() == presenceGreeting;
+        identity = PeerIdentityAnnouncement.parse(
+          utf8.decode(chunk, allowMalformed: true).trim(),
+        );
       } finally {
         socket.destroy();
       }
     } on SocketException {
-      reachable = false;
+      identity = null;
     } on TimeoutException {
       // No greeting back: the reverse rule exists but the far end (cable,
       // adb server, or desktop app) is not carrying the path right now.
-      reachable = false;
+      identity = null;
     } catch (_) {
       // Anything else — e.g. the loopback socket accepted but closed
       // without a single byte (StateError on the first chunk) — counts as
       // "not reachable": for a liveness probe, failing closed is always
       // safe, and a missing USB candidate only withholds a switch target.
-      reachable = false;
+      identity = null;
     } finally {
       _usbProbeInFlight = false;
     }
-    _applyUsbProbeResult(reachable);
+    _applyUsbProbeResult(identity);
   }
 
-  void _applyUsbProbeResult(bool reachable) {
-    if (reachable) {
+  void _applyUsbProbeResult(PeerIdentityAnnouncement? identity) {
+    if (identity != null) {
       _usbProbeConsecutiveFailures = 0;
-      if (!_nodes.containsKey(usbTunnelNodeId)) {
+      final existing = _nodes[usbTunnelNodeId];
+      if (existing == null ||
+          existing.nodeId != identity.nodeId ||
+          existing.displayName != identity.displayName) {
         _nodes[usbTunnelNodeId] = DiscoveredNode(
           id: usbTunnelNodeId,
           address: '127.0.0.1',
           transport: 'USB (ADB tunnel)',
           port: usbTunnelPresencePort,
           allAddresses: const ['127.0.0.1'],
+          nodeId: identity.nodeId,
+          displayName: identity.displayName,
         );
         _publishNodes();
       }
@@ -579,7 +723,8 @@ class LocalPeerDiscovery {
       onError(error);
     }
     _nodes.clear();
-    _serviceName = 'MLRC ACCS @ ${Platform.localHostname}';
+    _identity = await PeerIdentity.loadOrCreate();
+    _serviceName = 'MLRC ACCS @ ${_identity!.displayName}';
     _localIpv4Addresses.clear();
     for (final interface in await NetworkInterface.list(
       type: InternetAddressType.IPv4,
@@ -604,17 +749,18 @@ class LocalPeerDiscovery {
           'Another MLRC ACCS instance may already be running on this machine.',
         );
       }
-      _server!.listen((socket) {
-        socket
-          ..writeln(presenceGreeting)
-          ..close();
-      }, onError: onError);
+      _server!.listen(_servePresenceConnection, onError: onError);
 
       final service = BonsoirService(
         name: _serviceName!,
         type: _serviceType,
         port: _server!.port,
-        attributes: {'id': _instanceId, 'v': '1'},
+        attributes: {
+          'id': _instanceId,
+          'v': '2',
+          'node_id': _identity!.nodeId,
+          'display_name': _identity!.displayName,
+        },
       );
       _broadcast = BonsoirBroadcast(service: service);
       await _broadcast!.initialize();
@@ -629,6 +775,7 @@ class LocalPeerDiscovery {
           'The local discovery event stream was not initialized.',
         );
       }
+
       _discoverySubscription = events.listen(
         _handleDiscoveryEvent,
         onError: onError,
@@ -645,6 +792,40 @@ class LocalPeerDiscovery {
         // teardown must not mask the original start() failure.
       }
       rethrow;
+    }
+  }
+
+  Future<void> _servePresenceConnection(Socket socket) async {
+    try {
+      socket.writeln(
+        PeerIdentityAnnouncement(
+          nodeId: _identity!.nodeId,
+          displayName: _identity!.displayName,
+        ).encode(),
+      );
+      await socket.flush();
+      if (onControlRequest == null) return;
+      final input = StreamIterator<String>(
+        utf8.decoder.bind(socket).transform(const LineSplitter()),
+      );
+      if (await input.moveNext().timeout(const Duration(milliseconds: 750))) {
+        final request = jsonDecode(input.current);
+        if (request is Map && request['magic'] == 'MLRC-CTRL/2') {
+          final response = await onControlRequest!(
+            Map<String, dynamic>.from(request),
+          ).timeout(const Duration(seconds: 8));
+          socket.writeln(jsonEncode({'magic': 'MLRC-CTRL-ACK/2', ...response}));
+          await socket.flush();
+        }
+      }
+    } on TimeoutException {
+      // Plain presence probes only consume the identity line.
+    } on FormatException {
+      // Ignore unrelated clients.
+    } catch (error) {
+      onError(error);
+    } finally {
+      await socket.close();
     }
   }
 
@@ -769,6 +950,8 @@ class LocalPeerDiscovery {
         transport: 'Wi-Fi (mDNS)',
         port: service.port,
         allAddresses: [...routable, ...linkLocal],
+        nodeId: service.attributes['node_id'],
+        displayName: service.attributes['display_name'] ?? service.name,
       );
       _publishNodes();
       return;
@@ -776,7 +959,20 @@ class LocalPeerDiscovery {
 
     if (event is BonsoirDiscoveryServiceLostEvent) {
       final service = event.service;
-      if (_nodes.remove(service.name) != null) {
+      final existing = _nodes[service.name];
+      if (existing != null && existing.nodeId != null) {
+        _nodes[service.name] = DiscoveredNode(
+          id: existing.id,
+          address: existing.address,
+          transport: existing.transport,
+          port: existing.port,
+          status: 'unavailable',
+          allAddresses: existing.allAddresses,
+          nodeId: existing.nodeId,
+          displayName: existing.displayName,
+        );
+        _publishNodes();
+      } else if (_nodes.remove(service.name) != null) {
         _publishNodes();
       }
     }

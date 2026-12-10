@@ -85,6 +85,7 @@ pub struct BtRelayTransport {
     name: String,
     stream: Option<UnixStream>,
     framer: StreamFramer,
+    last_receive_at: Option<Instant>,
     read_timeout: Duration,
     last_connect_attempt: Option<Instant>,
     connect_retry_delay: Duration,
@@ -108,6 +109,7 @@ impl BtRelayTransport {
             name: relay_name.to_owned(),
             stream: None,
             framer: StreamFramer::new(),
+            last_receive_at: None,
             read_timeout: DEFAULT_READ_TIMEOUT,
             last_connect_attempt: None,
             connect_retry_delay: Duration::from_millis(400),
@@ -136,6 +138,7 @@ impl BtRelayTransport {
                 let _ = stream.set_read_timeout(Some(self.read_timeout));
                 let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
                 self.framer.reset();
+                self.last_receive_at = None;
                 self.stream = Some(stream);
                 Ok(true)
             }
@@ -144,7 +147,9 @@ impl BtRelayTransport {
             Err(error)
                 if matches!(
                     error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::WouldBlock
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::ConnectionRefused
+                        | io::ErrorKind::WouldBlock
                 ) =>
             {
                 Ok(false)
@@ -159,6 +164,7 @@ impl BtRelayTransport {
     fn invalidate_stream(&mut self) {
         self.stream = None;
         self.framer.reset();
+        self.last_receive_at = None;
         self.last_connect_attempt = None;
     }
 
@@ -188,12 +194,22 @@ impl Transport for BtRelayTransport {
         if !self.ensure_stream()? {
             return Err(BackendError::Io(io::Error::from(io::ErrorKind::WouldBlock)));
         }
+        if self
+            .last_receive_at
+            .is_some_and(|received| received.elapsed() > Duration::from_secs(6))
+        {
+            self.invalidate_stream();
+            return Err(BackendError::Io(io::Error::from(io::ErrorKind::WouldBlock)));
+        }
         let Some(stream) = self.stream.as_mut() else {
             return Err(BackendError::Io(io::Error::from(io::ErrorKind::WouldBlock)));
         };
         if let Err(error) = framing::write_frame::<UnixStream>(stream, frame) {
             self.invalidate_stream();
-            return Err(BackendError::Io(error));
+            return Err(BackendError::Io(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                error,
+            )));
         }
         self.note_bytes(frame.len() + framing::LENGTH_PREFIX_BYTES);
         Ok(())
@@ -211,13 +227,17 @@ impl Transport for BtRelayTransport {
         let read_result = framing::read_frame(stream, &mut self.framer, max_frame_bytes);
         match read_result {
             Ok(Some(frame)) => {
+                self.last_receive_at = Some(Instant::now());
                 self.note_bytes(frame.len() + framing::LENGTH_PREFIX_BYTES);
                 Ok(frame)
             }
             Ok(None) => Err(BackendError::Io(io::Error::from(io::ErrorKind::WouldBlock))),
             Err(error) => {
                 self.invalidate_stream();
-                Err(error)
+                Err(BackendError::Io(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    error,
+                )))
             }
         }
     }

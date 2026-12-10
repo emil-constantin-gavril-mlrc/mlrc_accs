@@ -1,9 +1,19 @@
+mod framing;
 mod tunnel;
 mod udp;
+
+#[cfg(target_os = "android")]
+mod bt_relay;
+#[cfg(windows)]
+mod bt_windows;
 
 #[cfg(feature = "usb")]
 mod usb;
 
+#[cfg(target_os = "android")]
+pub use bt_relay::BtRelayTransport;
+#[cfg(windows)]
+pub use bt_windows::BtRfcommTransport;
 pub use tunnel::{TunnelConfig, TunnelTransport};
 pub use udp::{UdpConfig, UdpTransport};
 
@@ -12,12 +22,18 @@ pub use usb::UsbBulkTransport;
 
 use std::time::Duration;
 
-use crate::BackendError;
+use crate::{BackendError, LinkMetrics};
 
 pub trait Transport: Send {
     fn communication_type(&self) -> crate::CommType;
     fn send(&mut self, frame: &[u8]) -> Result<(), BackendError>;
     fn receive(&mut self) -> Result<Vec<u8>, BackendError>;
+
+    /// Link-quality measurements for the fallback policy. Transports that
+    /// cannot measure anything return the default (all zeros).
+    fn link_metrics(&self) -> LinkMetrics {
+        LinkMetrics::default()
+    }
 }
 
 #[derive(Clone, Debug)]

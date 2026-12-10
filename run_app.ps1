@@ -69,7 +69,7 @@ if (-not (Test-Path $ConfigPath)) {
 # analyze/build at startup. Redirecting all toolchain write targets into this
 # repo keeps builds independent of that Windows verdict.
 $SandboxRoot = Join-Path $RepoRoot ".toolchain-sandbox"
-foreach ($SandboxDir in @("APPDATA", "Temp", "pub-cache", "cargo-home\registry")) {
+foreach ($SandboxDir in @("APPDATA", "Temp", "pub-cache", "gradle-home", "cargo-home\registry")) {
     New-Item -ItemType Directory -Path (Join-Path $SandboxRoot $SandboxDir) -Force | Out-Null
 }
 function Copy-CacheOnce {
@@ -84,11 +84,16 @@ function Copy-CacheOnce {
 }
 Copy-CacheOnce -From (Join-Path $env:LOCALAPPDATA "Pub\Cache") -To (Join-Path $SandboxRoot "pub-cache")
 Copy-CacheOnce -From (Join-Path $env:USERPROFILE ".cargo\registry") -To (Join-Path $SandboxRoot "cargo-home\registry")
+Copy-CacheOnce -From (Join-Path $env:USERPROFILE ".gradle") -To (Join-Path $SandboxRoot "gradle-home")
+Get-ChildItem -LiteralPath (Join-Path $SandboxRoot "gradle-home\wrapper\dists") `
+    -Recurse -Filter "*.zip.lck" -File -ErrorAction SilentlyContinue |
+    Remove-Item -Force -ErrorAction SilentlyContinue
 $env:APPDATA = Join-Path $SandboxRoot "APPDATA"
 $env:TEMP = Join-Path $SandboxRoot "Temp"
 $env:TMP = $env:TEMP
 $env:PUB_CACHE = Join-Path $SandboxRoot "pub-cache"
 $env:CARGO_HOME = Join-Path $SandboxRoot "cargo-home"
+$env:GRADLE_USER_HOME = Join-Path $SandboxRoot "gradle-home"
 $env:DART_METRICS_ENABLED = "false"
 $LogDirectory = Join-Path $RepoRoot "logs"
 New-Item -ItemType Directory -Path $LogDirectory -Force | Out-Null
@@ -117,8 +122,9 @@ if ($Target -eq "windows") {
     }
 }
 
-$LocalFlutter = Join-Path $RepoRoot "config\flutter\bin\flutter.bat"
-if (-not (Test-Path $LocalFlutter) -and -not (Get-Command flutter -ErrorAction SilentlyContinue)) {
+$UserFlutter = Join-Path $env:LOCALAPPDATA "mlrc-accs\flutter\bin\flutter.bat"
+$LegacyFlutter = Join-Path $RepoRoot "config\flutter\bin\flutter.bat"
+if (-not (Test-Path $UserFlutter) -and -not (Get-Command flutter -ErrorAction SilentlyContinue)) {
     Write-Host "Flutter was not found. Running the Flutter setup script..." -ForegroundColor Yellow
     & (Join-Path $SetupDir "setup_flutter.ps1")
     if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
@@ -126,10 +132,12 @@ if (-not (Test-Path $LocalFlutter) -and -not (Get-Command flutter -ErrorAction S
     }
 }
 
-if (Test-Path $LocalFlutter) {
-    $FlutterCommand = $LocalFlutter
+if (Test-Path $UserFlutter) {
+    $FlutterCommand = $UserFlutter
 } elseif (Get-Command flutter -ErrorAction SilentlyContinue) {
     $FlutterCommand = "flutter"
+} elseif (Test-Path $LegacyFlutter) {
+    $FlutterCommand = $LegacyFlutter
 } else {
     throw "Flutter setup completed, but Flutter could not be found."
 }
@@ -178,7 +186,21 @@ if ($Target -eq "android") {
 
     $env:ANDROID_HOME = $AndroidSdk
     $env:ANDROID_SDK_ROOT = $AndroidSdk
-    $FlutterSdk = Join-Path $RepoRoot "config\flutter"
+    $AndroidStudioJbr = Join-Path $env:ProgramFiles "Android\Android Studio\jbr"
+    if (Test-Path (Join-Path $AndroidStudioJbr "bin\java.exe")) {
+        $env:JAVA_HOME = $AndroidStudioJbr
+    }
+    $GradleWrapper = Join-Path $ProjectRoot "android\gradlew.bat"
+    if (Test-Path $GradleWrapper) {
+        & $GradleWrapper --stop
+        if ($LASTEXITCODE -ne 0) {
+            throw "Could not stop stale Gradle daemons."
+        }
+    }
+    $FlutterSdk = Split-Path (Split-Path $FlutterCommand -Parent) -Parent
+    if ($FlutterCommand -eq "flutter") {
+        $FlutterSdk = Split-Path (Split-Path (Get-Command flutter -ErrorAction Stop).Source -Parent) -Parent
+    }
     if (-not (Test-Path (Join-Path $FlutterSdk "packages\flutter_tools\lib\src\android\gradle_utils.dart"))) {
         $FlutterExecutable = (Get-Command $FlutterCommand -ErrorAction Stop).Source
         $FlutterSdk = Split-Path (Split-Path $FlutterExecutable -Parent) -Parent
@@ -290,6 +312,12 @@ if ($Target -eq "windows") {
         if ($VsSetupExitCode -ne 0) {
             Write-Warning "Visual Studio setup returned exit code $VsSetupExitCode, but the required C++ workload and ATL component are installed."
         }
+    }
+
+    Write-Host "Building the Rust backend for the Windows desktop app..." -ForegroundColor Cyan
+    & (Join-Path $RepoRoot "config\build\build_windows_rust.ps1")
+    if ($LASTEXITCODE -ne 0) {
+        throw "Rust backend build failed with exit code $LASTEXITCODE."
     }
 }
 

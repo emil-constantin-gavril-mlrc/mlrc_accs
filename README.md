@@ -1,6 +1,6 @@
 # MLRC ACCS
 
-This repository contains a Flutter-based Windows/Android screen-sharing prototype. It continuously captures and sends JPEG screen frames over Wi-Fi or, for an Android phone attached to a desktop, through an ADB forward/reverse TCP tunnel over USB. This is frame streaming rather than an inter-frame video codec or audio/video streaming stack. The optional libusb bulk transport remains a standalone Rust backend option.
+This repository contains a Flutter-based Windows/Android screen-sharing prototype. It captures and transmits screen frames over Wi-Fi, an ADB-backed USB tunnel, or paired-device Bluetooth RFCOMM. The active H.264 video pipeline falls back to JPEG still frames when the encoder is unavailable. The optional libusb bulk transport remains a standalone Rust backend option.
 
 ## Project purpose
 
@@ -78,9 +78,15 @@ Both apps must be discoverable and connected to the same LAN; allow the app thro
 
 Connect an Android phone to the desktop over USB, enable ADB debugging, and run peer discovery on the desktop. The desktop applies `adb forward` and `adb reverse` rules for the attached phone; on Android, select **USB Host (ADB tunnel)** and start transmit or receive. The two directions use distinct ADB client ports so their local listeners do not conflict. This is an ADB-backed TCP tunnel, not the standalone libusb bulk transport.
 
-The stream consists of independent JPEG frames; H.264/H.265 encoding, audio, encryption, and peer authentication are not implemented. Wi-Fi UDP frame packets are acknowledged and retried up to three times; the ADB tunnel uses ordered TCP. Both paths remain unencrypted and should only be used on trusted links.
+### Current Bluetooth workflow
 
-The project launchers build the required native Rust library automatically. The Windows CMake build compiles the DLL. For Android, the launcher uses `config/build/build_android_rust.ps1` on Windows or `config/build/build_android_rust.sh` on Linux. These scripts use the Flutter-selected NDK, install any missing Rust targets, and package the armeabi-v7a, arm64-v8a, and x86_64 libraries for Android API 23 under `screen_mirror/android/app/src/main/jniLibs/`. Direct Flutter Android commands bypass this preparation step; use `run_app.ps1` / `run_app.sh` or run the platform build script first.
+Pair the phone and desktop once in the operating-system Bluetooth settings. Peer discovery lists paired devices through Windows Plug and Play and Android `BluetoothAdapter.getBondedDevices`; an active RFCOMM/profile connection is not required for discovery. On Android, allow the `BLUETOOTH_CONNECT` prompt the first time discovery runs. Select the phone in the desktop app or the desktop in the Android app, start the receiver on one side, and then start the transmitter on the other.
+
+The phone hosts the MLRC SPP RFCOMM server and the desktop connects as the client. The paired devices must still be powered on and within range; pairing is required, but an active Bluetooth connection before starting MLRC is not.
+
+The stream uses H.264 when OpenH264 is available and otherwise falls back to independent JPEG frames. H.265, audio, encryption, and peer authentication are not implemented. Wi-Fi UDP frame packets are acknowledged and retried; the ADB and Bluetooth paths use ordered reliable streams. All paths remain unencrypted and should only be used on trusted links.
+
+The project launchers build the required native Rust library automatically. The Windows CMake build compiles the DLL. For Android, the launcher uses `config/build/build_android_rust.ps1` on Windows or `config/build/build_android_rust.sh` on Linux. These scripts use the Flutter-selected NDK, install any missing Rust targets, and package the armeabi-v7a, arm64-v8a, and x86_64 Rust libraries plus the matching NDK `libc++_shared.so` for Android API 23 under `screen_mirror/android/app/src/main/jniLibs/`. Direct Flutter Android commands bypass this preparation step; use `run_app.ps1` / `run_app.sh` or run the platform build script first.
 
 ## Configuration profiles
 
@@ -171,8 +177,8 @@ If a build reports missing Dart files under the Pub cache (for example `jni.dart
 
 ```powershell
 Push-Location .\screen_mirror
-..\config\flutter\bin\flutter.bat pub cache repair
-..\config\flutter\bin\flutter.bat pub get
+& "$env:LOCALAPPDATA\mlrc-accs\flutter\bin\flutter.bat" pub cache repair
+& "$env:LOCALAPPDATA\mlrc-accs\flutter\bin\flutter.bat" pub get
 Pop-Location
 ```
 
@@ -184,8 +190,8 @@ Target defaults to `host` and action defaults to `run`. Windows desktop builds m
 
 ### What setup automates
 
-- Flutter stable SDK is installed under `config/flutter/` if no SDK is available.
-- On Windows, the Flutter clone enables Git long-path support for checkout. If setup detects a partial checkout from an earlier path-length failure, remove `config\flutter\` and rerun the setup or launcher.
+- On Windows, Flutter stable is installed under `%LOCALAPPDATA%\mlrc-accs\flutter\` outside the repository sandbox. An existing `config\flutter\` checkout is migrated automatically.
+- The Flutter setup enables Git long-path support for checkout and updates. If setup detects an incomplete checkout, remove `%LOCALAPPDATA%\mlrc-accs\flutter\` and rerun the setup or launcher.
 - Rust is installed if missing, using the platform scripts in `config/setup/`.
 - Android SDK Platform-Tools (ADB) are checked for Windows and Linux desktop runs and Android targets. If ADB is unavailable, the launcher downloads the official Platform-Tools into `config/adb/` and adds them to the current process's `PATH`.
 - Android builds check the NDK version required by the selected Flutter SDK and install it through the Android CLI or `sdkmanager` if it is missing.
@@ -211,8 +217,9 @@ The `config/test/test_rust.ps1` and `config/test/test_rust.sh` scripts compile a
 The debug panel uses real OS capture and device discovery APIs:
 
 - **Screen capture:** click **Capture** to request a single current-screen preview. Windows and Linux use the desktop screenshot API. Android invokes the OS screen-capture consent flow, briefly records to the app-private cache, extracts one frame, and deletes the temporary recording. The preview is kept in app memory only and is discarded when replaced or when the app exits. While transmitting, each captured frame is sent to the selected peer. Android requires the user to approve the system prompt for each capture session; audio capture is not enabled.
-- **Wi-Fi discovery:** click **Discover** to advertise this app and discover other MLRC instances on the same LAN using mDNS service type `_mlrc-accs._tcp`. Discovery is opt-in and limited to peers advertising that service; it does not sweep the subnet or identify arbitrary devices. The app advertises a small TCP presence endpoint that returns `MLRC-ACCS/1`; Rust binds a UDP socket to the advertised port for frame transport.
+- **Wi-Fi discovery:** click **Discover** to advertise this app and discover other MLRC instances on the same LAN using mDNS service type `_mlrc-accs._tcp`. Discovery is opt-in and limited to peers advertising that service; it does not sweep the subnet or identify arbitrary devices. The app advertises a small TCP presence endpoint that returns `MLRC-ACCS/1`; Rust uses UDP for frame transport on the same port number.
 - **USB discovery:** on Windows and Linux hosts, **Discover** runs `adb devices -l` and shows ADB-reported devices, including their authorization state. The desktop launchers set up Platform-Tools if needed. Connect the device, enable USB debugging, and authorize the host on the device. An Android app cannot run host-side ADB to enumerate its own USB connection.
+- **Bluetooth discovery:** **Discover** lists already-paired devices even when their RFCOMM connection is inactive. Android may request `BLUETOOTH_CONNECT`; Windows uses its paired Bluetooth device inventory. Unpaired-device radio inquiry is not implemented. Paired audio/headset devices are shown with Bluetooth labels but do not provide the MLRC SPP service; select the phone/desktop MLRC endpoint, not a headset.
 
 Discovery requires devices to be on the same network with multicast/mDNS allowed. For Android, local network access is declared in the manifest. The same application must be running with discovery active on another device for that device to appear. After selecting a peer, start **Receive** on one device and **Transmit** on the other to open the Rust transport.
 
@@ -222,7 +229,7 @@ The Android Gradle scripts for `flutter_screen_recording` and `video_thumbnail` 
 
 ## Important implementation note
 
-The Flutter app now invokes the Rust UDP transport over FFI on Windows and Android, and a still-image frame can be sent between discovered peers. This is not yet a live or production-ready media streaming system: there is no continuous video capture, video codec pipeline, audio, pairing/authentication, encryption, or USB device-to-device support. UDP does not guarantee delivery, and the current frame protocol is intended only for trusted local networks.
+The Flutter app uses the Rust transport over FFI on Windows and Android. H.264 video encoding and decoding, continuous capture, Wi-Fi UDP, ADB-backed USB TCP, and Windows/Android RFCOMM are implemented. The session transport is selected explicitly by the user; automatic cross-transport handover is disabled until candidates can be tied to the same physical peer and measured rather than inferred from unrelated paired devices. Audio, end-to-end encryption, peer authentication, production device pairing, and the standalone native USB bulk workflow remain incomplete.
 
 ## Testing status
 
@@ -230,4 +237,4 @@ The project includes a starter widget test in `screen_mirror/test/widget_test.da
 
 ## Summary
 
-`MLRC ACCS` is a compact Flutter prototype for a Wi-Fi still-frame mirroring workflow with a Rust transport backend. It combines a dark terminal-style dashboard, environmental configuration profiles, peer discovery, and helper scripts for setup and launch.
+`MLRC ACCS` is a Flutter prototype for multi-transport screen sharing with a Rust transport backend. It combines a dark terminal dashboard, configuration profiles, peer discovery, H.264/JPEG capture, Wi-Fi, ADB-tunnel USB, and paired Bluetooth RFCOMM.

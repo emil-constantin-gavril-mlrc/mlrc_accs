@@ -2,6 +2,17 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:screen_mirror/debug_services.dart';
 
 void main() {
+  test('self-discovery rejects addresses owned by the local host', () {
+    expect(
+      isLocalPeerAddress('192.168.1.140', {'192.168.1.140', '192.168.1.175'}),
+      isTrue,
+    );
+    expect(
+      isLocalPeerAddress('192.168.1.202', {'192.168.1.140', '192.168.1.175'}),
+      isFalse,
+    );
+  });
+
   group('parseAdbDevices', () {
     test('parses authorized and unauthorized devices', () {
       final devices = parseAdbDevices('''

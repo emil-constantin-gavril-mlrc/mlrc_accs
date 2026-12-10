@@ -25,14 +25,17 @@ This paper describes the design of an operating-system- and transport-agnostic
 inter-node communication layer for interactive video streaming and USB
 On-The-Go (OTG) control. A shared application framing and session model is
 decoupled from transport adapters for local IP, USB, and a constrained
-Bluetooth fallback. Control prioritization and stale-frame expiry are design
-objectives. We define an evaluation across transport performance, handover
-disruption, control responsiveness, and implementation portability. The current
-prototype supports continuous video streaming and transport fallback across
-its implemented transports. Context-dependent automatic selection based on
-inter-node payload remains future work. This draft reports no measured
-performance results; the evaluation tables identify measurements for the
-existing fallback and the proposed payload-aware selection.
+Bluetooth fallback. The design prioritizes control traffic, expires stale
+video frames rather than accumulating delay, and uses measured link conditions
+and hysteresis to guide fallback and recovery. We define an evaluation across
+transport performance, handover disruption, control responsiveness, and
+implementation portability. The current prototype supports peer discovery and
+single still-image transfer over Wi-Fi, with a Rust transport core and a
+standalone USB bulk option; continuous video, end-to-end USB OTG device
+communication, Bluetooth, and automatic cross-transport handover remain
+unimplemented. Consequently, this draft reports no measured performance
+results. The evaluation tables identify the measurements required to test the
+design's claims.
 \end{abstract}
 
 \begin{IEEEkeywords}
@@ -63,20 +66,22 @@ This paper makes three contributions:
 \begin{itemize}
   \item A transport-independent session and framing design for interactive
   video and control traffic across IP and non-IP proximity links.
-  \item A candidate future-work policy for context-dependent protocol
-  selection using payload class, link availability, measured performance,
-  workload priorities, and hysteresis.
+  \item A fallback policy that combines link availability, measured
+  performance, workload priorities, and hysteresis, with explicit behavior
+  for degraded links.
   \item An evaluation protocol and result templates covering latency,
   goodput, handover disruption, frame freshness, and cross-platform
   implementation cost.
 \end{itemize}
 
-These contributions distinguish implemented functionality from proposed
-extension. The current prototype provides continuous video streaming and
-transport fallback across the transports integrated in the system. The
-payload-aware automatic protocol-selection policy described below is not yet
-implemented. We therefore document the existing behavior, define an
-evaluation plan, and leave quantitative results as placeholders.
+These are design contributions, not a claim that the full system has been
+implemented or validated. The current project is a prototype that discovers
+peers and sends individual captured images over Wi-Fi using a Rust backend.
+Its USB bulk transport is a standalone option and does not yet provide
+end-to-end OTG connectivity between application peers. It does not currently
+stream continuous video, implement Bluetooth, or switch transports
+automatically. We therefore present the architecture and a reproducible
+evaluation plan, leaving results as placeholders.
 
 \section{Problem and Design Goals}
 \subsection{Communication Model}
@@ -181,28 +186,31 @@ minimum workload-specific constraints, such as a minimum control service
 rate. The score is a design hypothesis; its weights and thresholds require
 empirical calibration and are not yet selected.
 
-The existing fallback mechanism handles loss or degradation of the active
-transport. The context-dependent selector described here is future work: it
-would select a protocol using the inter-node payload class and measured link
-conditions rather than connectivity alone. In that design, it would not
-switch on a single transient sample; it would require sustained degradation
-before switching down and a sustained improvement margin before switching
-back. A handover would retain session state and control sequence numbers while
-discarding late data from the old path. The current implementation's exact
-fallback triggers, recovery behavior, and supported transport pairs should
-be recorded with the experiment configuration.
+The selector does not switch on a single transient sample. It requires a
+candidate to remain degraded for a configured interval before switching
+down, and requires a sustained improvement margin before switching back to
+a preferred link. A handover increments a path generation identifier so
+late data from the old path can be ignored. Session state and control
+sequence numbers are retained across the transition. Whether make-before-break
+is feasible depends on simultaneous adapter availability and is left as an
+implementation/evaluation question.
 
 \section{Prototype Status}
-The current system combines a Flutter interface with a Rust communication
-backend and supports continuous video streaming and transport fallback.
-Fallback and streaming are treated as implemented capabilities; their
-performance and coverage across operating systems and transport pairs remain
-to be quantified in the evaluation. The system does not yet perform
-context-dependent automatic protocol selection based on inter-node payload
-type (for example, distinguishing control messages from video when choosing
-a transport). That selector, including its policy thresholds and adaptation
-behavior, is proposed future work rather than a measured feature of the
-current prototype.
+The repository currently contains a Flutter interface and a Rust backend
+connected through a C ABI/FFI boundary. It supports peer discovery and
+single still-image transmission over Wi-Fi using UDP framing, acknowledgments,
+and bounded reassembly/jitter handling. A USB bulk implementation can be
+built as a standalone backend feature, but the application does not currently
+establish a peer-to-peer USB OTG session through it. Screen capture is not
+continuous video encoding. Bluetooth adapters and automatic fallback are
+not implemented.
+
+Accordingly, the prototype demonstrates only part of the intended
+cross-platform layering. The full design must additionally implement
+continuous capture/encoding, media deadlines and adaptation, USB endpoint
+negotiation, Bluetooth control transport, adapter health reporting, session
+recovery, and security protections. Those components are prerequisites to
+the multi-transport evaluation below.
 
 \section{Experimental Methodology}
 \subsection{Questions}
@@ -214,10 +222,7 @@ The evaluation should answer:
   occur during fallback and recovery?
   \item \textbf{RQ3:} Does traffic prioritization preserve control
   responsiveness when video saturates a constrained link?
-  \item \textbf{RQ4:} Under an explicit energy budget, can the proposed
-  energy-aware selector reduce device energy use while preserving control
-  service, compared with the existing fallback?
-  \item \textbf{RQ5:} What portion of the implementation is shared across
+  \item \textbf{RQ4:} What portion of the implementation is shared across
   operating systems, and what runtime/resource costs accompany the design?
 \end{itemize}
 
@@ -230,43 +235,18 @@ video workload, and a mixed interactive workload. Repeat trials across
 multiple link conditions and report sample counts, median, 95th percentile,
 dispersion, and confidence intervals. Randomize run order where practical.
 
-For fallback-delay tests, trigger the conditions handled by the existing
-mechanism, such as abrupt loss of the active link. Separately test gradual
-degradation below a configured service threshold for the proposed selector.
-Timestamp (i) the trigger, (ii) degradation detection, (iii) selection of the replacement
-transport, (iv) readiness of that transport, (v) delivery of the first
-control message, and (vi) display of the first valid, non-stale video frame.
-Report each interval separately as well as total control interruption and
-video interruption; this distinguishes slow detection from slow reconnection
-or media recovery. Test each supported ordered transport pair, including
-fallback and recovery directions, and record failed transitions, lost or
-expired frames, and control-message delay. Compare the existing fallback with a fixed-link baseline. Evaluate the
-future payload-aware selector separately, against the existing fallback and,
-if implemented, a no-hysteresis policy.
-
-For evaluation of the proposed energy-aware selector, define a device energy reserve or remaining
-runtime budget before each trial, then exercise the selector at several
-reserve levels under matched control-only and mixed video/control workloads.
-Record the state and threshold that caused a decision, selected transport,
-quality reduction, and any time spent in control-only mode. Measure device
-power with an external power meter where possible; otherwise use a documented
-platform energy estimate and identify it as an estimate. Subtract or report
-idle power separately, and normalize energy by session duration and delivered
-useful frames. Compare the energy-aware policy against the same session with
-energy weighting disabled. A lower-power transport must be established by
-measurement rather than assumed from its link type; report control latency
-and frame freshness alongside energy savings to expose quality trade-offs.
-Keep device, battery state, workload, and radio conditions matched across
-paired runs.
+For handover tests, disable or attenuate the active link under controlled
+conditions and record detection time, time until first useful frame on the
+new link, dropped or stale frames, control-message delay, and whether the
+session recovers without user intervention. Compare the proposed policy with
+a fixed-link baseline and, if implemented, a no-hysteresis policy. Do not
+compare hardware or codec configurations as if they were equivalent.
 
 \subsection{Metrics}
 Measure end-to-end control RTT and one-way delay where clock synchronization
 allows; video goodput; frame age at display; delivered and expired frame
-counts; frame rate; fallback detection, selection, readiness, and recovery
-delays; control and video interruption; reconnection success; CPU, memory,
-and energy; and shared versus platform-specific source lines. For energy
-trials report measurement equipment or estimation method, idle baseline,
-incremental energy, and energy per useful delivered frame. State the
+counts; frame rate; handover interruption; reconnection success; CPU, memory,
+and energy; and shared versus platform-specific source lines. State the
 capture-to-display measurement method and clock error. Network RTT must not
 be presented as capture-to-display latency.
 
@@ -292,34 +272,17 @@ Bluetooth & TBD & TBD & TBD & TBD & TBD\\
 \end{table}
 
 \begin{table}[t]
-\caption{Fallback and Recovery Delay (Placeholder)}
+\caption{Fallback and Recovery (Placeholder)}
 \label{tab:handover-results}
 \centering
-\scriptsize
-\begin{tabular}{lccccc}
+\begin{tabular}{lcccc}
 \toprule
-Transition & Detect & Select & Ready & Control & Video\\
- & (ms) & (ms) & (ms) & gap (ms) & gap (ms)\\
+Transition & Detect & Resume & Frames lost & Control gap\\
+ & (ms) & (ms) & (count) & (ms)\\
 \midrule
-Wi-Fi $\rightarrow$ USB & TBD & TBD & TBD & TBD & TBD\\
-USB $\rightarrow$ Bluetooth & TBD & TBD & TBD & TBD & TBD\\
-Wi-Fi $\rightarrow$ Bluetooth & TBD & TBD & TBD & TBD & TBD\\
-\bottomrule
-\end{tabular}
-\end{table}
-
-\begin{table}[t]
-\caption{Energy-Constrained Fallback (Placeholder)}
-\label{tab:energy-fallback-results}
-\centering
-\scriptsize
-\begin{tabular}{lccccc}
-\toprule
-Policy & Reserve & Selected & Energy & Control & Frame\\
- & (Wh or \%) & link & saving (\%) & RTT (ms) & age (ms)\\
-\midrule
-Energy-aware & TBD & TBD & TBD & TBD & TBD\\
-Energy weight off & TBD & TBD & TBD & TBD & TBD\\
+Wi-Fi $\rightarrow$ USB & TBD & TBD & TBD & TBD\\
+USB $\rightarrow$ Bluetooth & TBD & TBD & TBD & TBD\\
+Wi-Fi $\rightarrow$ Bluetooth & TBD & TBD & TBD & TBD\\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -329,9 +292,8 @@ Energy weight off & TBD & TBD & TBD & TBD & TBD\\
 \fbox{\parbox{0.94\columnwidth}{\centering
 \textbf{Results plot placeholder}\\[2pt]
 Plot control RTT and displayed frame age over time for a forced
-Wi-Fi-to-fallback transition. Mark degradation trigger, detection,
-replacement-link readiness, first control delivery, and first valid frame.}}
-\caption{Suggested timeline for measuring fallback delay and interruption.}
+Wi-Fi-to-fallback transition. Include transport state and uncertainty.}}
+\caption{Suggested time-series visualization for a forced link transition.}
 \label{fig:handover}
 \end{figure}
 
@@ -371,14 +333,13 @@ degradation, and fallback across distinct local link types. This claim
 remains to be tested against implemented systems and measured baselines.
 
 \section{Limitations and Future Work}
-The current system supports continuous video streaming and transport
-fallback, but this draft contains no measured performance, energy,
-reliability, or code-sharing results. The principal future-work item is
-context-dependent automatic protocol selection using inter-node payload
-characteristics together with measured link conditions. Future evaluation
-must compare this selector with the existing fallback, quantify its effects
-on control delay, frame freshness, and energy use, and document the supported
-transport/operating-system combinations. Broader multi-node routing and
+The present work is at the architecture and partial-prototype stage.
+Continuous video, USB OTG peer communication, Bluetooth, runtime fallback,
+and the proposed adaptation policy are unimplemented. No performance,
+energy, reliability, or code-sharing claims can yet be substantiated. Future
+work will complete the missing adapters and media path, define wire-format
+and security requirements, tune policy thresholds on measured devices, and
+conduct the evaluation in Section VI. Broader multi-node routing and
 battery-aware topology selection are outside the scope of this pairwise
 study.
 
@@ -386,11 +347,12 @@ study.
 We presented a design for inter-node interactive streaming that separates
 session semantics from operating-system-specific transport adapters and
 gives control and video distinct scheduling and degradation behavior.
-The current prototype provides continuous video streaming and transport
-fallback. Context-dependent automatic protocol selection based on inter-node
-payload remains future work, and the performance and energy benefits of both
-the existing fallback and that proposed extension must be established
-empirically.
+Fallback among local IP, USB OTG, and Bluetooth is framed as a measured,
+hysteretic decision rather than a binary connectivity check. The current
+prototype validates only Wi-Fi still-image transfer and part of the shared
+Rust/Flutter integration. Completing and evaluating the video and OTG paths
+is necessary before the proposed continuity and performance benefits can be
+claimed.
 
 \begin{thebibliography}{00}
 

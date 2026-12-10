@@ -17,6 +17,11 @@ const INCOMPLETE_FRAME_TTL: Duration = Duration::from_secs(5);
 const MAX_SEND_ATTEMPTS: usize = 3;
 const ACK_TIMEOUT: Duration = Duration::from_millis(500);
 const PACKET_SEND_DELAY: Duration = Duration::from_micros(100);
+/// Single-attempt deadline used when `UdpConfig::realtime_frames` is set:
+/// video frames that miss their acknowledgement window are dropped (counted
+/// as loss for the policy) instead of stalling the send worker.
+const REALTIME_ACK_TIMEOUT: Duration = Duration::from_millis(200);
+const METRIC_WINDOW: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug)]
 pub struct UdpConfig {
@@ -26,6 +31,9 @@ pub struct UdpConfig {
     pub receive_timeout: Duration,
     pub jitter_buffer_frames: usize,
     pub jitter_timeout: Duration,
+    /// True for streaming sessions: unacknowledged frames are dropped and
+    /// counted as loss instead of failing the transport with an error.
+    pub realtime_frames: bool,
 }
 
 impl Default for UdpConfig {
@@ -37,6 +45,88 @@ impl Default for UdpConfig {
             receive_timeout: Duration::from_secs(1),
             jitter_buffer_frames: 4,
             jitter_timeout: Duration::from_millis(40),
+            realtime_frames: false,
+        }
+    }
+}
+
+/// Sliding-window goodput estimator shared by the send and receive paths.
+#[derive(Debug)]
+struct GoodputWindow {
+    started: Instant,
+    bytes: usize,
+    committed_kbps: f64,
+}
+
+impl GoodputWindow {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            bytes: 0,
+            committed_kbps: 0.0,
+        }
+    }
+
+    fn note(&mut self, bytes: usize) {
+        self.bytes += bytes;
+        let elapsed = self.started.elapsed();
+        if elapsed >= METRIC_WINDOW {
+            self.committed_kbps = (self.bytes as f64 * 8.0) / elapsed.as_secs_f64() / 1000.0;
+            self.bytes = 0;
+            self.started = Instant::now();
+        }
+    }
+
+    fn rate(&self) -> f64 {
+        let elapsed = self.started.elapsed();
+        if elapsed.is_zero() {
+            return self.committed_kbps;
+        }
+        let live = (self.bytes as f64 * 8.0) / elapsed.as_secs_f64() / 1000.0;
+        self.committed_kbps.max(live)
+    }
+}
+
+#[derive(Debug)]
+struct SendQuality {
+    round_trip_ms: f64,
+    jitter_ms: f64,
+    samples: u64,
+    frames_sent: u64,
+    frames_failed: u64,
+    retransmitted_frames: u64,
+    window: GoodputWindow,
+    last_sample: Option<Instant>,
+}
+
+impl SendQuality {
+    fn new() -> Self {
+        Self {
+            round_trip_ms: 0.0,
+            jitter_ms: 0.0,
+            samples: 0,
+            frames_sent: 0,
+            frames_failed: 0,
+            retransmitted_frames: 0,
+            window: GoodputWindow::new(),
+            last_sample: None,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ReceiveQuality {
+    delivered_frames: u64,
+    skipped_frames: u64,
+    window: GoodputWindow,
+}
+
+impl ReceiveQuality {
+    fn new() -> Self {
+        Self {
+            delivered_frames: 0,
+            skipped_frames: 0,
+            window: GoodputWindow::new(),
         }
     }
 }
@@ -58,11 +148,14 @@ struct Packet<'a> {
 pub struct UdpTransport {
     socket: UdpSocket,
     config: UdpConfig,
+    last_peer: Option<std::net::SocketAddr>,
     next_frame_id: u32,
     expected_frame_id: Option<u32>,
     incomplete: BTreeMap<u32, FrameAssembly>,
     ready: BTreeMap<u32, Vec<u8>>,
     gap_started_at: Option<Instant>,
+    send_quality: SendQuality,
+    receive_quality: ReceiveQuality,
 }
 
 impl UdpTransport {
@@ -92,16 +185,18 @@ impl UdpTransport {
         }
 
         let socket = UdpSocket::bind(config.bind_address)?;
-        socket.connect(config.peer_address)?;
 
         Ok(Self {
             socket,
             config,
+            last_peer: None,
             next_frame_id: 0,
             expected_frame_id: Some(0),
             incomplete: BTreeMap::new(),
             ready: BTreeMap::new(),
             gap_started_at: None,
+            send_quality: SendQuality::new(),
+            receive_quality: ReceiveQuality::new(),
         })
     }
 
@@ -127,7 +222,21 @@ impl UdpTransport {
         let frame_id = self.next_frame_id;
         self.next_frame_id = self.next_frame_id.wrapping_add(1);
 
-        for _ in 0..MAX_SEND_ATTEMPTS {
+        let attempts_allowed = if self.config.realtime_frames {
+            1
+        } else {
+            MAX_SEND_ATTEMPTS
+        };
+        let ack_timeout = if self.config.realtime_frames {
+            REALTIME_ACK_TIMEOUT
+        } else {
+            ACK_TIMEOUT
+        };
+
+        let mut attempts_used = 0_usize;
+        for _ in 0..attempts_allowed {
+            attempts_used += 1;
+            let attempt_started = Instant::now();
             for chunk_index in 0..chunk_count {
                 let start = usize::from(chunk_index) * self.config.packet_payload_bytes;
                 let end = (start + self.config.packet_payload_bytes).min(frame.len());
@@ -139,7 +248,7 @@ impl UdpTransport {
                 packet.extend_from_slice(&chunk_count.to_be_bytes());
                 packet.extend_from_slice(chunk);
 
-                let sent = self.socket.send(&packet)?;
+                let sent = self.socket.send_to(&packet, self.config.peer_address)?;
                 if sent != packet.len() {
                     return Err(BackendError::Transport(format!(
                         "UDP sent {sent} of {} packet bytes",
@@ -151,18 +260,52 @@ impl UdpTransport {
                 }
             }
 
-            if self.wait_for_ack(frame_id)? {
+            if self.wait_for_ack(frame_id, ack_timeout)? {
+                self.note_acknowledged_frame(frame.len(), attempts_used, attempt_started.elapsed());
                 return Ok(());
             }
         }
 
+        self.note_failed_frame();
+        if self.config.realtime_frames {
+            // Video path: drop the frame, keep the session alive. The policy
+            // layer turns the accumulated loss into an encoder downgrade or
+            // a transport switch.
+            return Ok(());
+        }
+
         Err(BackendError::Transport(format!(
-            "UDP frame {frame_id} was not acknowledged after {MAX_SEND_ATTEMPTS} attempts"
+            "UDP frame {frame_id} was not acknowledged after {attempts_used} attempts"
         )))
     }
 
-    fn wait_for_ack(&self, frame_id: u32) -> Result<bool, BackendError> {
-        let deadline = Instant::now() + ACK_TIMEOUT;
+    fn note_acknowledged_frame(&mut self, frame_bytes: usize, attempts: usize, sample: Duration) {
+        let quality = &mut self.send_quality;
+        quality.frames_sent += 1;
+        quality.retransmitted_frames += attempts.saturating_sub(1) as u64;
+        let sample_ms = sample.as_secs_f64() * 1000.0;
+        if quality.samples == 0 {
+            quality.round_trip_ms = sample_ms;
+            quality.jitter_ms = 0.0;
+        } else {
+            let deviation = (sample_ms - quality.round_trip_ms).abs();
+            quality.round_trip_ms = quality.round_trip_ms * 0.8 + sample_ms * 0.2;
+            quality.jitter_ms = quality.jitter_ms * 0.8 + deviation * 0.2;
+        }
+        quality.samples += 1;
+        quality.window.note(frame_bytes);
+        quality.last_sample = Some(Instant::now());
+    }
+
+    fn note_failed_frame(&mut self) {
+        let quality = &mut self.send_quality;
+        quality.frames_failed += 1;
+        quality.samples += 1;
+        quality.last_sample = Some(Instant::now());
+    }
+
+    fn wait_for_ack(&self, frame_id: u32, ack_timeout: Duration) -> Result<bool, BackendError> {
+        let deadline = Instant::now() + ack_timeout;
         let mut packet = [0_u8; MAX_UDP_PAYLOAD];
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -170,13 +313,14 @@ impl UdpTransport {
                 return Ok(false);
             }
             self.socket.set_read_timeout(Some(remaining))?;
-            match self.socket.recv(&mut packet) {
-                Ok(bytes)
+            match self.socket.recv_from(&mut packet) {
+                Ok((bytes, source))
                     if bytes == ACK_BYTES
                         && packet[..4] == ACK_MAGIC
                         && u32::from_be_bytes(
                             packet[4..8].try_into().expect("fixed-width slice"),
-                        ) == frame_id =>
+                        ) == frame_id
+                        && source.port() == self.config.peer_address.port() =>
                 {
                     return Ok(true);
                 }
@@ -198,7 +342,8 @@ impl UdpTransport {
         let mut packet = [0_u8; ACK_BYTES];
         packet[..4].copy_from_slice(&ACK_MAGIC);
         packet[4..].copy_from_slice(&frame_id.to_be_bytes());
-        let sent = self.socket.send(&packet)?;
+        let peer = self.last_peer.unwrap_or(self.config.peer_address);
+        let sent = self.socket.send_to(&packet, peer)?;
         if sent != packet.len() {
             return Err(BackendError::Transport(format!(
                 "UDP sent {sent} of {} acknowledgement bytes",
@@ -217,8 +362,9 @@ impl UdpTransport {
 
             let timeout = self.read_timeout();
             self.socket.set_read_timeout(Some(timeout))?;
-            match self.socket.recv(&mut packet) {
-                Ok(packet_bytes) => {
+            match self.socket.recv_from(&mut packet) {
+                Ok((packet_bytes, source)) => {
+                    self.last_peer = Some(source);
                     self.expire_incomplete_frames();
                     let decoded = decode_packet(&packet[..packet_bytes])?;
                     self.push_chunk(
@@ -340,6 +486,8 @@ impl UdpTransport {
             if let Some(frame) = self.ready.remove(&expected) {
                 self.expected_frame_id = Some(expected.wrapping_add(1));
                 self.gap_started_at = None;
+                self.receive_quality.delivered_frames += 1;
+                self.receive_quality.window.note(frame.len());
                 return Some(frame);
             }
             if self.ready.is_empty() {
@@ -354,6 +502,7 @@ impl UdpTransport {
             }
 
             let next = self.closest_ready_sequence(expected)?;
+            self.receive_quality.skipped_frames += next.wrapping_sub(expected) as u64;
             self.expected_frame_id = Some(next);
             self.gap_started_at = None;
         }
@@ -405,6 +554,45 @@ impl super::Transport for UdpTransport {
     fn receive(&mut self) -> Result<Vec<u8>, BackendError> {
         self.receive_frame()
     }
+
+    fn link_metrics(&self) -> crate::LinkMetrics {
+        let send_quality = &self.send_quality;
+        let receive_quality = &self.receive_quality;
+
+        let send_total = send_quality.frames_sent + send_quality.frames_failed;
+        let send_loss = if send_total > 0 {
+            1000.0
+                * (send_quality.frames_failed as f64
+                    + 0.5 * send_quality.retransmitted_frames as f64)
+                / send_total as f64
+        } else {
+            0.0
+        };
+        let receive_total = receive_quality.delivered_frames + receive_quality.skipped_frames;
+        let receive_loss = if receive_total > 0 {
+            1000.0 * receive_quality.skipped_frames as f64 / receive_total as f64
+        } else {
+            0.0
+        };
+
+        let age_ms = match send_quality.last_sample {
+            Some(sampled) => sampled.elapsed().as_secs_f64() * 1000.0,
+            None => f64::MAX,
+        };
+
+        crate::LinkMetrics {
+            round_trip_ms: send_quality.round_trip_ms,
+            jitter_ms: send_quality.jitter_ms,
+            goodput_kbps: send_quality
+                .window
+                .rate()
+                .max(receive_quality.window.rate()),
+            loss_permille: send_loss.max(receive_loss),
+            frames_sent: send_quality.frames_sent,
+            frames_failed: send_quality.frames_failed,
+            age_ms,
+        }
+    }
 }
 
 fn is_before(candidate: u32, expected: u32) -> bool {
@@ -452,6 +640,7 @@ mod tests {
             receive_timeout: Duration::from_secs(2),
             jitter_buffer_frames: 4,
             jitter_timeout: Duration::from_millis(40),
+            realtime_frames: false,
         };
         let mut sender = UdpTransport::new(config.clone()).unwrap();
 
@@ -465,6 +654,41 @@ mod tests {
 
         let expected = frame.clone();
         let sender_thread = thread::spawn(move || sender.send(&frame));
+        assert_eq!(receiver.receive().unwrap(), expected);
+        sender_thread.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn receiver_acks_the_actual_sender_when_configured_peer_address_differs() {
+        let receiver_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let receiver_address = receiver_socket.local_addr().unwrap();
+        drop(receiver_socket);
+
+        let sender = UdpTransport::new(UdpConfig {
+            bind_address: "127.0.0.1:0".parse().unwrap(),
+            peer_address: receiver_address,
+            packet_payload_bytes: 64,
+            receive_timeout: Duration::from_secs(2),
+            jitter_buffer_frames: 1,
+            jitter_timeout: Duration::from_millis(10),
+            realtime_frames: false,
+        })
+        .unwrap();
+        let receiver_config = UdpConfig {
+            bind_address: receiver_address,
+            peer_address: "127.0.0.1:9".parse().unwrap(),
+            packet_payload_bytes: 64,
+            receive_timeout: Duration::from_secs(2),
+            jitter_buffer_frames: 1,
+            jitter_timeout: Duration::from_millis(10),
+            realtime_frames: false,
+        };
+        let mut receiver = UdpTransport::new(receiver_config).unwrap();
+        let mut sender = sender;
+        let expected = b"ack-the-observed-source".to_vec();
+        let payload = expected.clone();
+
+        let sender_thread = thread::spawn(move || sender.send(&payload));
         assert_eq!(receiver.receive().unwrap(), expected);
         sender_thread.join().unwrap().unwrap();
     }
@@ -544,6 +768,7 @@ mod tests {
             receive_timeout: Duration::from_secs(2),
             jitter_buffer_frames: 4,
             jitter_timeout: Duration::from_millis(100),
+            realtime_frames: false,
         };
         let mut receiver = UdpTransport::new(config).unwrap();
 

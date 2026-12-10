@@ -29,6 +29,7 @@ int _ipv4Preference(String address) {
   if (address.startsWith('169.254.')) {
     return 4;
   }
+
   if (address.startsWith('192.168.')) {
     return 0;
   }
@@ -41,9 +42,19 @@ int _ipv4Preference(String address) {
   return 2;
 }
 
+bool isLocalPeerAddress(String address, Set<String> localAddresses) =>
+    localAddresses.contains(address);
+
 /// Opens a short-lived TCP handshake to the peer's presence endpoint so a
 /// wrong/unreachable advertised address fails fast with an actionable log
 /// line instead of silently sending UDP frames into a black hole.
+///
+/// The handshake is only considered complete when the peer answers with the
+/// exact [LocalPeerDiscovery.presenceGreeting]: a bare connect() can succeed
+/// against the wrong thing (an `adb reverse` loopback is accepted by adbd
+/// even when the path beyond the cable is dead; a foreign process could be
+/// squatting the presence port), so the greeting proves an actual MLRC ACCS
+/// presence listener sits behind the socket.
 ///
 /// A peer can advertise several IPv4 addresses at once (a stale disconnected
 /// adapter, a virtual NIC, plus the live Wi-Fi adapter). Candidates are probed
@@ -59,16 +70,25 @@ Future<String> verifyPeerReachability(
   ];
   final failures = <String>[];
   for (final candidate in candidates) {
+    Socket? socket;
     try {
-      final socket = await Socket.connect(
-        candidate,
-        peer.port,
-        timeout: timeout,
-      );
+      socket = await Socket.connect(candidate, peer.port, timeout: timeout);
+      final chunk = await socket.first.timeout(timeout);
+      final greeting = utf8.decode(chunk, allowMalformed: true).trim();
+      if (greeting != LocalPeerDiscovery.presenceGreeting) {
+        throw FormatException(
+          'answered "$greeting" instead of the presence greeting '
+          '"${LocalPeerDiscovery.presenceGreeting}"',
+        );
+      }
       socket.destroy();
       return candidate;
     } catch (error) {
-      failures.add('$candidate -> ${_reachabilityErrorText(error)}');
+      socket?.destroy();
+      final text = error is FormatException
+          ? '$candidate -> ${error.message}'
+          : '$candidate -> ${_reachabilityErrorText(error)}';
+      failures.add(text);
     }
   }
   throw SocketException(
@@ -170,13 +190,77 @@ Future<String> _resolveAdbExecutable() async {
   return adbPath ?? 'adb';
 }
 
+/// Lists Windows Bluetooth devices that are already paired. This uses the
+/// registry-backed Plug and Play inventory, so no RFCOMM connection is needed
+/// and a device can appear while its current profile connections are idle.
+Future<List<DiscoveredNode>> findWindowsBluetoothPeers() async {
+  if (!Platform.isWindows) {
+    return const [];
+  }
+  const script = r'''
+  $devices = Get-PnpDevice -Class Bluetooth -PresentOnly -ErrorAction SilentlyContinue |
+    Where-Object { $_.InstanceId -match 'DEV_([0-9A-Fa-f]{12})' } |
+    ForEach-Object {
+      $raw = $Matches[1]
+      [pscustomobject]@{
+        name = $_.FriendlyName
+        address = (($raw -split '(.{2})' | Where-Object { $_ }) -join ':').ToUpperInvariant()
+      }
+    } |
+    Sort-Object address -Unique
+  $devices | ConvertTo-Json -Compress
+  ''';
+  final result = await Process.run('powershell.exe', [
+    '-NoProfile',
+    '-NonInteractive',
+    '-Command',
+    script,
+  ]);
+  if (result.exitCode != 0) {
+    throw ProcessException(
+      'powershell.exe',
+      const [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        'Bluetooth discovery',
+      ],
+      result.stderr.toString().trim(),
+      result.exitCode,
+    );
+  }
+  final output = result.stdout.toString().trim();
+  if (output.isEmpty || output == 'null') {
+    return const [];
+  }
+  final decoded = jsonDecode(output);
+  final entries = decoded is List ? decoded : <dynamic>[decoded];
+  return entries
+      .whereType<Map>()
+      .map((entry) {
+        final name = entry['name']?.toString().trim();
+        final address = entry['address']?.toString().trim();
+        if (address == null || address.isEmpty) {
+          return null;
+        }
+        return DiscoveredNode(
+          id: 'BT ${name == null || name.isEmpty ? address : name}',
+          address: address,
+          transport: 'Bluetooth (RFCOMM)',
+          port: 0,
+          allAddresses: const [],
+        );
+      })
+      .whereType<DiscoveredNode>()
+      .toList();
+}
+
 Future<List<AdbDevice>> findAdbDevices() async {
   if (!Platform.isWindows && !Platform.isLinux && !Platform.isMacOS) {
     throw UnsupportedError(
       'ADB USB discovery is supported on desktop hosts only.',
     );
   }
-
   final executable = await _resolveAdbExecutable();
   ProcessResult result;
   try {
@@ -309,9 +393,28 @@ class LocalPeerDiscovery {
   static const int usbTunnelHostConnectPort = 38433;
   static const int usbTunnelPresencePort = 38431;
 
+  /// Fixed first-contact payload the presence TCP listener writes and closes.
+  /// Probers must see exactly this before trusting a peer: `adb reverse`
+  /// sockets on the phone are accepted locally by adbd even when the cable
+  /// path beyond them is dead, so connect() alone would be a phantom.
+  static const String presenceGreeting = 'MLRC-ACCS/1';
+
+  /// Node id used for the loopback USB peer on Android (probe-managed and
+  /// manual button addions share it).
+  static const String usbTunnelNodeId = 'USB Host (ADB tunnel)';
+
+  static const Duration _usbProbeInterval = Duration(seconds: 3);
+  static const Duration _usbProbeTimeout = Duration(seconds: 1);
+  static const int _usbProbeFailuresBeforeRemoval = 2;
+
+  Timer? _usbProbeTimer;
+  bool _usbProbeInFlight = false;
+  int _usbProbeConsecutiveFailures = 0;
+
   final void Function(List<DiscoveredNode> nodes) onNodesChanged;
   final void Function(Object error) onError;
   final Map<String, DiscoveredNode> _nodes = {};
+  final Set<String> _localIpv4Addresses = {};
 
   String? _serviceName;
   ServerSocket? _server;
@@ -359,18 +462,112 @@ class LocalPeerDiscovery {
   /// Adds the loopback peer used by the direct USB link on the Android side.
   /// It stands in for the desktop host: while the phone is attached, the
   /// host's peer discovery applies `adb reverse`, so 127.0.0.1 on the phone
-  /// reaches the host machine through the cable.
+  /// reaches the host machine through the cable. While discovery runs this
+  /// node is also (and normally only) managed by the loopback probe below;
+  /// the button uses this as a manual retry.
   DiscoveredNode addUsbTunnelNode() {
     final node = DiscoveredNode(
-      id: 'USB Host (ADB tunnel)',
+      id: usbTunnelNodeId,
       address: '127.0.0.1',
       transport: 'USB (ADB tunnel)',
       port: usbTunnelPresencePort,
       allAddresses: const ['127.0.0.1'],
     );
     _nodes[node.id] = node;
+    // Give a manual add a full debounce window before the probe may take it
+    // back out (the desktop app may be starting up right now).
+    _usbProbeConsecutiveFailures = 0;
     onNodesChanged(_nodes.values.toList());
     return node;
+  }
+
+  /// Arms the Android-only loopback probe that keeps the USB (ADB tunnel)
+  /// peer present exactly while the desktop host is reachable through the
+  /// cable. 127.0.0.1:[usbTunnelPresencePort] is the device end of the
+  /// host's `adb reverse` rules: a full [presenceGreeting] round trip proves
+  /// the rules are live *and* the desktop's presence listener answers —
+  /// adbd accepts these loopback sockets even over a dead tunnel, so a bare
+  /// connect() would be a phantom candidate.
+  void _startUsbTunnelProbe() {
+    if (!Platform.isAndroid || _usbProbeTimer != null) {
+      return;
+    }
+    _usbProbeConsecutiveFailures = 0;
+    _usbProbeTimer = Timer.periodic(_usbProbeInterval, (_) {
+      unawaited(_probeUsbTunnel());
+    });
+    unawaited(_probeUsbTunnel());
+  }
+
+  Future<void> _probeUsbTunnel() async {
+    if (_usbProbeInFlight) {
+      return;
+    }
+    _usbProbeInFlight = true;
+    var reachable = false;
+    try {
+      final socket = await Socket.connect(
+        InternetAddress.loopbackIPv4,
+        usbTunnelPresencePort,
+        timeout: _usbProbeTimeout,
+      );
+      try {
+        socket.setOption(SocketOption.tcpNoDelay, true);
+      } catch (_) {
+        // Best effort; the greeting check does not depend on it.
+      }
+      try {
+        final chunk = await socket.first.timeout(_usbProbeTimeout);
+        reachable =
+            utf8.decode(chunk, allowMalformed: true).trim() == presenceGreeting;
+      } finally {
+        socket.destroy();
+      }
+    } on SocketException {
+      reachable = false;
+    } on TimeoutException {
+      // No greeting back: the reverse rule exists but the far end (cable,
+      // adb server, or desktop app) is not carrying the path right now.
+      reachable = false;
+    } catch (_) {
+      // Anything else — e.g. the loopback socket accepted but closed
+      // without a single byte (StateError on the first chunk) — counts as
+      // "not reachable": for a liveness probe, failing closed is always
+      // safe, and a missing USB candidate only withholds a switch target.
+      reachable = false;
+    } finally {
+      _usbProbeInFlight = false;
+    }
+    _applyUsbProbeResult(reachable);
+  }
+
+  void _applyUsbProbeResult(bool reachable) {
+    if (reachable) {
+      _usbProbeConsecutiveFailures = 0;
+      if (!_nodes.containsKey(usbTunnelNodeId)) {
+        _nodes[usbTunnelNodeId] = DiscoveredNode(
+          id: usbTunnelNodeId,
+          address: '127.0.0.1',
+          transport: 'USB (ADB tunnel)',
+          port: usbTunnelPresencePort,
+          allAddresses: const ['127.0.0.1'],
+        );
+        _publishNodes();
+      }
+      return;
+    }
+    if (!_nodes.containsKey(usbTunnelNodeId)) {
+      return;
+    }
+    _usbProbeConsecutiveFailures += 1;
+    // Debounce: a single blip (adbd restart, radio hiccup) must not pull the
+    // USB candidate out from under the policy engine mid-session; two
+    // consecutive failed probes (~6 s) mean the cable or the desktop app
+    // genuinely went away.
+    if (_usbProbeConsecutiveFailures >= _usbProbeFailuresBeforeRemoval) {
+      _nodes.remove(usbTunnelNodeId);
+      _publishNodes();
+    }
   }
 
   Future<void> start() async {
@@ -382,7 +579,17 @@ class LocalPeerDiscovery {
       onError(error);
     }
     _nodes.clear();
-    _serviceName = 'MLRC ACCS';
+    _serviceName = 'MLRC ACCS @ ${Platform.localHostname}';
+    _localIpv4Addresses.clear();
+    for (final interface in await NetworkInterface.list(
+      type: InternetAddressType.IPv4,
+      includeLoopback: false,
+      includeLinkLocal: true,
+    )) {
+      for (final address in interface.addresses) {
+        _localIpv4Addresses.add(address.address);
+      }
+    }
 
     try {
       try {
@@ -399,7 +606,7 @@ class LocalPeerDiscovery {
       }
       _server!.listen((socket) {
         socket
-          ..writeln('MLRC-ACCS/1')
+          ..writeln(presenceGreeting)
           ..close();
       }, onError: onError);
 
@@ -429,6 +636,7 @@ class LocalPeerDiscovery {
       await _discovery!.start();
       _discoveryStarted = true;
       _publishNodes();
+      _startUsbTunnelProbe();
     } catch (_) {
       try {
         await stop();
@@ -447,6 +655,16 @@ class LocalPeerDiscovery {
   /// and failures are collected and re-thrown together at the end.
   Future<void> stop() async {
     final failures = <String>[];
+
+    // The probe is torn down first and unconditionally: it holds only a
+    // timer, and a probe firing mid-teardown would resurrect the USB peer
+    // after stop() has cleared the node list.
+    final probe = _usbProbeTimer;
+    _usbProbeTimer = null;
+    if (probe != null) {
+      probe.cancel();
+    }
+    _usbProbeConsecutiveFailures = 0;
 
     final subscription = _discoverySubscription;
     _discoverySubscription = null;
@@ -523,11 +741,19 @@ class LocalPeerDiscovery {
           continue;
         }
         final value = parsedAddress!.address;
+        if (isLocalPeerAddress(value, _localIpv4Addresses)) {
+          continue;
+        }
         if (value.startsWith('169.254.') || value == '127.0.0.1') {
           linkLocal.add(value);
         } else {
           routable.add(value);
         }
+      }
+      if (routable.isEmpty && linkLocal.isEmpty) {
+        _nodes.remove(service.name);
+        _publishNodes();
+        return;
       }
       String? ipv4Address;
       for (final candidate in routable) {

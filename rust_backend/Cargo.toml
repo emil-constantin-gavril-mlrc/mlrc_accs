@@ -16,4 +16,17 @@ default = []
 usb = ["dep:rusb"]
 
 [dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+openh264 = "0.9.10"
 rusb = { version = "0.9.4", optional = true }
+
+# Android-only: std's abstract-namespace Unix socket constructors
+# (SocketAddr::from_path_with_length) are still unstable, so bt_relay.rs
+# builds sockaddr_un and connects through libc directly.
+[target.'cfg(target_os = "android")'.dependencies]
+libc = "0.2"
+
+# NOTE: an earlier cl.exe D8050 crash during this crate's C build was traced
+# to the *target directory location*, not the dependency itself. Set
+# CARGO_TARGET_DIR outside the workspace when building (e.g. C:\temp\mlrc_target).
+# Stock crates.io openh264-sys2 0.9.10 builds fine under that redirect.

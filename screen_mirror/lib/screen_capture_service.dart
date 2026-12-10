@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:desktop_screenshot/desktop_screenshot.dart';
 import 'package:flutter/services.dart';
@@ -41,7 +42,7 @@ class ScreenCaptureService {
       if (bytes == null || bytes.isEmpty) {
         throw StateError('The desktop capture API returned no image.');
       }
-      return _encodeCompactFrame(bytes);
+      return _encodeCompactFrameAsync(bytes);
     }
 
     if (Platform.isAndroid) {
@@ -74,7 +75,11 @@ class ScreenCaptureService {
     }
   }
 
-  Uint8List _encodeCompactFrame(Uint8List bytes) {
+  Future<Uint8List> _encodeCompactFrameAsync(Uint8List bytes) {
+    return Isolate.run(() => _encodeCompactFrame(bytes));
+  }
+
+  static Uint8List _encodeCompactFrame(Uint8List bytes) {
     final decoded = img.decodeImage(bytes);
     if (decoded == null) {
       throw const FormatException(

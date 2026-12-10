@@ -3,6 +3,7 @@ package com.isvisoft.flutter_screen_recording
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.graphics.Bitmap
@@ -18,7 +19,6 @@ import android.os.IBinder
 import android.util.DisplayMetrics
 import android.util.Log
 import androidx.core.app.ActivityCompat
-import androidx.core.content.ContextCompat
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.MethodChannel.MethodCallHandler
@@ -35,16 +35,19 @@ import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
 class FlutterScreenRecordingPlugin : 
     MethodCallHandler, 
     PluginRegistry.ActivityResultListener,
+    PluginRegistry.RequestPermissionsResultListener,
     FlutterPlugin, 
     ActivityAware {
 
     private var mScreenDensity: Int = 0
     var mMediaRecorder: MediaRecorder? = null
     val mProjectionManager: MediaProjectionManager by lazy {
-        ContextCompat.getSystemService(
-            pluginBinding!!.applicationContext,
-            MediaProjectionManager::class.java
-        ) ?: throw Exception("MediaProjectionManager not found")
+        // Plain Context.getSystemService: ContextCompat.getSystemService(Context, Class)
+        // is newer than the androidx.core version this plugin resolves through
+        // appcompat 1.6.0 (core 1.9.x) and does not compile against it.
+        (pluginBinding!!.applicationContext
+            .getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager)
+            ?: throw Exception("MediaProjectionManager not found")
     }
     var mMediaProjection: MediaProjection? = null
     var mMediaProjectionCallback: MediaProjectionCallback? = null
@@ -67,6 +70,12 @@ class FlutterScreenRecordingPlugin :
 
     private var serviceConnection: ServiceConnection? = null
     private var serviceBound = false
+
+    // MLRC ACCS Bluetooth bridge (see BluetoothRelay.kt).
+    private var bluetoothRelay: BluetoothRelay? = null
+    private var bluetoothChannel: MethodChannel? = null
+    private var pendingBluetoothPermissionResult: Result? = null
+    private val BLUETOOTH_PERMISSION_REQUEST_CODE = 334
 
     private fun completePendingResult(value: Boolean) {
         pendingResult?.success(value)
@@ -223,8 +232,11 @@ class FlutterScreenRecordingPlugin :
                 val display = activityBinding!!.activity.display
                 display?.getRealMetrics(metrics)
             } else {
-                @SuppressLint("NewApi")
-                val defaultDisplay = pluginBinding!!.applicationContext.display
+                // Context.display only exists on API 31+ — calling it in this
+                // (< R) branch would NoSuchMethodError on API 23–30 devices.
+                // WindowManager.defaultDisplay is available since API 1.
+                @Suppress("DEPRECATION")
+                val defaultDisplay = activityBinding!!.activity.windowManager.defaultDisplay
                 defaultDisplay?.getMetrics(metrics)
             }
             mScreenDensity = metrics.densityDpi
@@ -473,7 +485,82 @@ class FlutterScreenRecordingPlugin :
         activityBinding = binding;
         val channel = MethodChannel(pluginBinding!!.binaryMessenger, "flutter_screen_recording")
         channel.setMethodCallHandler(this)
+        attachBluetoothChannel()
         activityBinding!!.addActivityResultListener(this)
+        activityBinding!!.addRequestPermissionsResultListener(this)
+    }
+
+    private fun attachBluetoothChannel() {
+        if (bluetoothChannel != null) return
+        val appContext = pluginBinding!!.applicationContext
+        val relay = BluetoothRelay(appContext)
+        bluetoothRelay = relay
+        val btChannel = MethodChannel(pluginBinding!!.binaryMessenger, "mlrc_bluetooth")
+        btChannel.setMethodCallHandler { call, result ->
+            try {
+                when (call.method) {
+                    "btPermissionGranted" -> result.success(relay.hasConnectPermission())
+                    "requestBtPermissions" -> requestBluetoothPermissions(result)
+                    "listBonded" -> result.success(relay.bondedDevices())
+                    "startBtServer" -> {
+                        relay.start()
+                        result.success(true)
+                    }
+                    "stopBt" -> {
+                        relay.stop()
+                        result.success(true)
+                    }
+                    else -> result.notImplemented()
+                }
+            } catch (e: Exception) {
+                result.error("bluetooth_failed", e.message, null)
+            }
+        }
+        bluetoothChannel = btChannel
+    }
+
+    private fun requestBluetoothPermissions(result: Result) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            result.success(true)
+            return
+        }
+        val missing = listOf(
+            android.Manifest.permission.BLUETOOTH_CONNECT
+        ).filter {
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                pluginBinding!!.applicationContext,
+                it
+            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isEmpty()) {
+            result.success(true)
+            return
+        }
+        if (pendingBluetoothPermissionResult != null) {
+            result.error("permission_in_progress", "A Bluetooth permission request is already active", null)
+            return
+        }
+        pendingBluetoothPermissionResult = result
+        ActivityCompat.requestPermissions(
+            activityBinding!!.activity,
+            missing.toTypedArray(),
+            BLUETOOTH_PERMISSION_REQUEST_CODE
+        )
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ): Boolean {
+        if (requestCode != BLUETOOTH_PERMISSION_REQUEST_CODE) {
+            return false
+        }
+        pendingBluetoothPermissionResult?.success(
+            bluetoothRelay?.hasConnectPermission() == true
+        )
+        pendingBluetoothPermissionResult = null
+        return true
     }
 
     override fun onDetachedFromActivityForConfigChanges() {}
@@ -482,7 +569,12 @@ class FlutterScreenRecordingPlugin :
         activityBinding = binding;
     }
 
-    override fun onDetachedFromActivity() {}
+    override fun onDetachedFromActivity() {
+        bluetoothChannel?.setMethodCallHandler(null)
+        bluetoothChannel = null
+        bluetoothRelay?.stop()
+        bluetoothRelay = null
+    }
 
     inner class MediaProjectionCallback : MediaProjection.Callback() {
         override fun onStop() {

@@ -19,9 +19,9 @@
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::{BackendError, CommType};
+use crate::{BackendError, CommType, LinkMetrics};
 
 use super::Transport;
 
@@ -67,6 +67,9 @@ pub struct TunnelTransport {
     header_filled: usize,
     frame: Vec<u8>,
     frame_filled: usize,
+    window_started: Instant,
+    window_bytes: usize,
+    goodput_kbps: f64,
 }
 
 impl TunnelTransport {
@@ -84,8 +87,8 @@ impl TunnelTransport {
                 ));
             }
             Some(port) => {
-                let listener = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], port)))
-                    .map_err(|error| {
+                let listener =
+                    TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], port))).map_err(|error| {
                         BackendError::Transport(format!(
                             "cannot listen for USB tunnel peers on port {port}: {error}"
                         ))
@@ -104,6 +107,9 @@ impl TunnelTransport {
             header_filled: 0,
             frame: Vec::new(),
             frame_filled: 0,
+            window_started: Instant::now(),
+            window_bytes: 0,
+            goodput_kbps: 0.0,
         })
     }
 
@@ -114,13 +120,12 @@ impl TunnelTransport {
         self.frame_filled = 0;
     }
 
-    fn configure_stream(
-        stream: &TcpStream,
-        config: &TunnelConfig,
-    ) -> Result<(), BackendError> {
+    fn configure_stream(stream: &TcpStream, config: &TunnelConfig) -> Result<(), BackendError> {
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(config.read_timeout))?;
-        stream.set_write_timeout(Some(config.connect_attempt_timeout.max(config.read_timeout)))?;
+        stream.set_write_timeout(Some(
+            config.connect_attempt_timeout.max(config.read_timeout),
+        ))?;
         Ok(())
     }
 
@@ -204,141 +209,152 @@ impl TunnelTransport {
             self.reset_frame_state();
             return Err(BackendError::Io(error));
         }
+        self.note_bytes(payload.len() + LENGTH_PREFIX_BYTES);
         Ok(())
     }
 
     pub fn receive(&mut self) -> Result<Vec<u8>, BackendError> {
         if !self.next_stream()? {
-            return Err(BackendError::Io(io::Error::from(
-                io::ErrorKind::WouldBlock,
-            )));
+            return Err(BackendError::Io(io::Error::from(io::ErrorKind::WouldBlock)));
         }
-        let max_frame_bytes = self.config.max_frame_bytes;
-        let Self {
-            stream,
-            header,
-            header_filled,
-            frame,
-            frame_filled,
-            ..
-        } = self;
-        if stream.is_none() {
-            return Err(BackendError::Io(io::Error::from(
-                io::ErrorKind::WouldBlock,
-            )));
-        }
-
-        let disconnected = |stream: &mut Option<TcpStream>,
-                            header: &mut [u8; LENGTH_PREFIX_BYTES],
-                            header_filled: &mut usize,
-                            frame: &mut Vec<u8>,
-                            frame_filled: &mut usize,
-                            reason: String|
-         -> BackendError {
-            *stream = None;
-            *header = [0; LENGTH_PREFIX_BYTES];
-            *header_filled = 0;
-            *frame_filled = 0;
-            frame.clear();
-            BackendError::Transport(reason)
-        };
-
-        while *header_filled < LENGTH_PREFIX_BYTES {
-            let read_result = stream
-                .as_mut()
-                .expect("the stream presence was checked above")
-                .read(&mut header[*header_filled..LENGTH_PREFIX_BYTES]);
-            match read_result {
-                Ok(0) => {
-                    return Err(disconnected(
-                        stream,
-                        header,
-                        header_filled,
-                        frame,
-                        frame_filled,
-                        "the USB tunnel peer disconnected".to_owned(),
-                    ));
-                }
-                Ok(read) => *header_filled += read,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    // Partial state is preserved; the worker loop polls again.
-                    return Err(BackendError::Io(error));
-                }
-                Err(error) => {
-                    return Err(disconnected(
-                        stream,
-                        header,
-                        header_filled,
-                        frame,
-                        frame_filled,
-                        format!("the USB tunnel read failed: {error}"),
-                    ));
-                }
+        let completed = {
+            let max_frame_bytes = self.config.max_frame_bytes;
+            let Self {
+                stream,
+                header,
+                header_filled,
+                frame,
+                frame_filled,
+                ..
+            } = self;
+            if stream.is_none() {
+                return Err(BackendError::Io(io::Error::from(io::ErrorKind::WouldBlock)));
             }
-        }
 
-        if *frame_filled == 0 {
-            let length = u32::from_be_bytes(*header) as usize;
-            if length == 0 || length > max_frame_bytes {
+            let disconnected = |stream: &mut Option<TcpStream>,
+                                header: &mut [u8; LENGTH_PREFIX_BYTES],
+                                header_filled: &mut usize,
+                                frame: &mut Vec<u8>,
+                                frame_filled: &mut usize,
+                                reason: String|
+             -> BackendError {
                 *stream = None;
                 *header = [0; LENGTH_PREFIX_BYTES];
                 *header_filled = 0;
-                return Err(BackendError::Transport(format!(
-                    "the USB tunnel peer announced an invalid frame length of {length}"
-                )));
-            }
-            frame.clear();
-            frame.resize(length, 0);
-        }
+                *frame_filled = 0;
+                frame.clear();
+                BackendError::Transport(reason)
+            };
 
-        while *frame_filled < frame.len() {
-            let read_result = stream
-                .as_mut()
-                .expect("the stream presence was checked above")
-                .read(&mut frame[*frame_filled..]);
-            match read_result {
-                Ok(0) => {
-                    return Err(disconnected(
-                        stream,
-                        header,
-                        header_filled,
-                        frame,
-                        frame_filled,
-                        "the USB tunnel peer disconnected mid-frame".to_owned(),
-                    ));
-                }
-                Ok(read) => *frame_filled += read,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    return Err(BackendError::Io(error));
-                }
-                Err(error) => {
-                    return Err(disconnected(
-                        stream,
-                        header,
-                        header_filled,
-                        frame,
-                        frame_filled,
-                        format!("the USB tunnel read failed mid-frame: {error}"),
-                    ));
+            while *header_filled < LENGTH_PREFIX_BYTES {
+                let read_result = stream
+                    .as_mut()
+                    .expect("the stream presence was checked above")
+                    .read(&mut header[*header_filled..LENGTH_PREFIX_BYTES]);
+                match read_result {
+                    Ok(0) => {
+                        return Err(disconnected(
+                            stream,
+                            header,
+                            header_filled,
+                            frame,
+                            frame_filled,
+                            "the USB tunnel peer disconnected".to_owned(),
+                        ));
+                    }
+                    Ok(read) => *header_filled += read,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        // Partial state is preserved; the worker loop polls again.
+                        return Err(BackendError::Io(error));
+                    }
+                    Err(error) => {
+                        return Err(disconnected(
+                            stream,
+                            header,
+                            header_filled,
+                            frame,
+                            frame_filled,
+                            format!("the USB tunnel read failed: {error}"),
+                        ));
+                    }
                 }
             }
-        }
 
-        let completed = std::mem::take(frame);
-        *header = [0; LENGTH_PREFIX_BYTES];
-        *header_filled = 0;
-        *frame_filled = 0;
+            if *frame_filled == 0 {
+                let length = u32::from_be_bytes(*header) as usize;
+                if length == 0 || length > max_frame_bytes {
+                    *stream = None;
+                    *header = [0; LENGTH_PREFIX_BYTES];
+                    *header_filled = 0;
+                    return Err(BackendError::Transport(format!(
+                        "the USB tunnel peer announced an invalid frame length of {length}"
+                    )));
+                }
+                frame.clear();
+                frame.resize(length, 0);
+            }
+
+            while *frame_filled < frame.len() {
+                let read_result = stream
+                    .as_mut()
+                    .expect("the stream presence was checked above")
+                    .read(&mut frame[*frame_filled..]);
+                match read_result {
+                    Ok(0) => {
+                        return Err(disconnected(
+                            stream,
+                            header,
+                            header_filled,
+                            frame,
+                            frame_filled,
+                            "the USB tunnel peer disconnected mid-frame".to_owned(),
+                        ));
+                    }
+                    Ok(read) => *frame_filled += read,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        return Err(BackendError::Io(error));
+                    }
+                    Err(error) => {
+                        return Err(disconnected(
+                            stream,
+                            header,
+                            header_filled,
+                            frame,
+                            frame_filled,
+                            format!("the USB tunnel read failed mid-frame: {error}"),
+                        ));
+                    }
+                }
+            }
+
+            let completed = std::mem::take(frame);
+            *header = [0; LENGTH_PREFIX_BYTES];
+            *header_filled = 0;
+            *frame_filled = 0;
+            completed
+        };
+        self.note_bytes(completed.len() + LENGTH_PREFIX_BYTES);
         Ok(completed)
+    }
+
+    fn note_bytes(&mut self, bytes: usize) {
+        self.window_bytes += bytes;
+        let elapsed = self.window_started.elapsed();
+        if elapsed >= Duration::from_secs(2) {
+            self.goodput_kbps = (self.window_bytes as f64 * 8.0) / elapsed.as_secs_f64() / 1000.0;
+            self.window_bytes = 0;
+            self.window_started = Instant::now();
+        }
     }
 }
 
@@ -353,6 +369,20 @@ impl Transport for TunnelTransport {
 
     fn receive(&mut self) -> Result<Vec<u8>, BackendError> {
         TunnelTransport::receive(self)
+    }
+
+    fn link_metrics(&self) -> LinkMetrics {
+        LinkMetrics {
+            // The adb tunnel rides on USB bulk transfers: no RTT probe and no
+            // loss beyond TCP retransmission, so goodput is the signal.
+            round_trip_ms: 0.0,
+            jitter_ms: 0.0,
+            goodput_kbps: self.goodput_kbps,
+            loss_permille: 0.0,
+            frames_sent: 0,
+            frames_failed: 0,
+            age_ms: 0.0,
+        }
     }
 }
 

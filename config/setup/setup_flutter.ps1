@@ -1,7 +1,9 @@
 $ErrorActionPreference = "Stop"
 
-$InstallDir = Split-Path $PSScriptRoot -Parent
+$InstallDir = Join-Path $env:LOCALAPPDATA "mlrc-accs"
 $FlutterDir = Join-Path $InstallDir "flutter"
+$RepoConfigDir = Split-Path $PSScriptRoot -Parent
+$LegacyFlutterDir = Join-Path $RepoConfigDir "flutter"
 $FlutterBin = Join-Path $FlutterDir "bin"
 
 Write-Host "=== 1. Ensuring installation directory exists ===" -ForegroundColor Cyan
@@ -10,10 +12,18 @@ if (-not (Test-Path $InstallDir)) {
 }
 
 if (-not (Test-Path (Join-Path $FlutterDir ".git"))) {
-    Write-Host "=== 2. Flutter SDK not found. Cloning repository via git ===" -ForegroundColor Cyan
-    git -c core.longpaths=true clone -b stable https://github.com/flutter/flutter.git $FlutterDir
-    if ($LASTEXITCODE -ne 0) {
-        throw "Flutter SDK clone failed. Git long-path support was enabled for this clone. If this left a partial checkout at '$FlutterDir', remove that directory and rerun setup."
+    if (Test-Path (Join-Path $LegacyFlutterDir ".git")) {
+        Write-Host "=== 2. Migrating the existing Flutter SDK outside the repository sandbox ===" -ForegroundColor Cyan
+        robocopy $LegacyFlutterDir $FlutterDir /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NP /SL | Out-Null
+        if ($LASTEXITCODE -ge 8) {
+            throw "Flutter SDK migration failed. Remove the partial directory '$FlutterDir' and rerun setup."
+        }
+    } else {
+        Write-Host "=== 2. Flutter SDK not found. Cloning repository via git ===" -ForegroundColor Cyan
+        git -c core.longpaths=true clone -b stable https://github.com/flutter/flutter.git $FlutterDir
+        if ($LASTEXITCODE -ne 0) {
+            throw "Flutter SDK clone failed. Git long-path support was enabled for this clone. If this left a partial checkout at '$FlutterDir', remove that directory and rerun setup."
+        }
     }
 } else {
     Write-Host "=== 2. Flutter SDK already present. Checking for updates... ===" -ForegroundColor Cyan

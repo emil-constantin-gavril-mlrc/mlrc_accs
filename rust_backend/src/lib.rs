@@ -1,5 +1,7 @@
 mod ffi;
+pub mod policy;
 pub mod transport;
+pub mod video;
 
 use std::error::Error;
 use std::fmt;
@@ -97,6 +99,48 @@ pub enum OperationMode {
 pub enum CommType {
     Usb,
     Wifi,
+    Bluetooth,
+}
+
+impl CommType {
+    pub fn from_c_int(value: i32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Usb),
+            1 => Some(Self::Wifi),
+            2 => Some(Self::Bluetooth),
+            _ => None,
+        }
+    }
+
+    pub fn as_c_int(self) -> i32 {
+        match self {
+            Self::Usb => 0,
+            Self::Wifi => 1,
+            Self::Bluetooth => 2,
+        }
+    }
+}
+
+/// Link-level measurements harvested by the transports and consumed by the
+/// scheduling/fallback policy (see `policy.rs` and the paper's cost model
+/// `C_i(w) = α·L + β·J + γ/(B + ε) + δ·P + η·E + κ·S`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LinkMetrics {
+    /// Smoothed round-trip / acknowledge latency estimate in milliseconds.
+    pub round_trip_ms: f64,
+    /// Smoothed absolute deviation of the round-trip estimate (jitter proxy).
+    pub jitter_ms: f64,
+    /// Measured application goodput over a recent sliding window (kb/s).
+    pub goodput_kbps: f64,
+    /// Fraction of frames lost or retransmitted, in per-mille (0..1000).
+    pub loss_permille: f64,
+    /// Frames attempted since the transport started.
+    pub frames_sent: u64,
+    /// Frames dropped after exhausting retries (realtime mode).
+    pub frames_failed: u64,
+    /// Milliseconds since the last measurement sample; large ages mean the
+    /// link is idle or stalled.
+    pub age_ms: f64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -147,10 +191,7 @@ impl Watcher {
     /// Wraps a ready-made transport (used by the FFI layer for the USB-over-
     /// adb tunnel, which has no vendor/product IDs to look up).
     #[doc(hidden)]
-    pub fn with_transport(
-        mode: OperationMode,
-        transport: Box<dyn Transport>,
-    ) -> Self {
+    pub fn with_transport(mode: OperationMode, transport: Box<dyn Transport>) -> Self {
         Self {
             mode,
             transport,
@@ -188,6 +229,11 @@ impl Watcher {
             });
         }
         self.transport.receive()
+    }
+
+    /// Link-quality measurements for the fallback policy.
+    pub fn link_metrics(&self) -> LinkMetrics {
+        self.transport.link_metrics()
     }
 }
 
